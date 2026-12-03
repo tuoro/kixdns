@@ -196,33 +196,23 @@ thread_local! {
 }
 
 /// 不等待地收池里第 `idx` 个 socket 现有的回答，各自交给等它的查询（见 [`hand_over_udp_reply`]）；没有可收的了是
-/// `WouldBlock`。一次系统调用收一批（recvmmsg）：没收满就是收空了，当场报 `WouldBlock`，tokio 就此等下一个回答到，不用再
-/// 收一次来问。逐个收的话每个回答后面都跟着这样空收的一次
+/// `WouldBlock`。一次系统调用收一批，收空了不用再收一次来问（见 `Datagrams::recv_ready`）
 /// Receives without waiting the replies socket `idx` of the pool now holds, each handed to the
 /// query waiting for it (see [`hand_over_udp_reply`]); `WouldBlock` with nothing more to receive.
-/// One system call takes a batch (recvmmsg): a batch not full means the socket ran empty, told as
-/// `WouldBlock` at once, so tokio waits for the next reply with no further receive to ask.
-/// Received one by one, every reply is followed by such an empty receive
+/// One system call takes a batch, and a socket run empty takes no further receive to tell (see
+/// `Datagrams::recv_ready`)
 #[cfg(target_os = "linux")]
 fn receive_replies(
     idx: usize,
     socket: &tokio::net::UdpSocket,
     inflight: &UdpInflightMap,
 ) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    socket.try_io(tokio::io::Interest::READABLE, || {
-        UDP_RECEIVED.with_borrow_mut(|received| {
-            let got = received.recv(socket.as_raw_fd())?;
-            for k in 0..got {
-                if let Some((reply, from)) = received.get(k) {
-                    hand_over_udp_reply(idx, inflight, reply, from.addr());
-                }
-            }
-            if got < REPLIES_AT_ONCE {
-                return Err(std::io::ErrorKind::WouldBlock.into());
-            }
-            Ok(())
-        })
+    UDP_RECEIVED.with_borrow_mut(|received| {
+        let got = received.recv_ready(socket)?;
+        for (reply, from) in (0..got).filter_map(|k| received.get(k)) {
+            hand_over_udp_reply(idx, inflight, reply, from.addr());
+        }
+        Ok(())
     })
 }
 

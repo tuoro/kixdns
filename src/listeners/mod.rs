@@ -847,11 +847,8 @@ const RECEIVED_BEFORE_YIELD: usize = 32;
 /// receives and sends. With nothing to read the worker yields to tokio and does not spin.
 #[cfg(target_os = "linux")]
 async fn receive_in_batches(socket: &Arc<UdpSocket>, engine: &Arc<Engine>) -> ! {
-    use std::os::fd::AsRawFd;
-    use tokio::io::Interest;
     use udp_batch::{Received, Replies};
 
-    let fd = socket.as_raw_fd();
     let mut replies = Replies::default();
     let pending = Arc::new(PendingReplies::default());
     pending
@@ -867,7 +864,7 @@ async fn receive_in_batches(socket: &Arc<UdpSocket>, engine: &Arc<Engine>) -> ! 
     loop {
         let read = match &mut turns {
             Some(taking) => taking.read(socket, &mut received),
-            None => socket.try_io(Interest::READABLE, || received.recv(fd)),
+            None => received.recv_ready(socket),
         };
         let got = match read {
             Ok(got) => got,
@@ -1075,14 +1072,10 @@ impl TakingTurns {
         socket: &UdpSocket,
         received: &mut udp_batch::Received,
     ) -> std::io::Result<usize> {
-        use std::os::fd::AsRawFd;
-        use tokio::io::Interest;
-
         let before = (self.reading.samples_left > 0)
             .then(|| crate::socket_utils::udp_receive_queue(socket))
             .flatten();
-        let fd = socket.as_raw_fd();
-        let got = socket.try_io(Interest::READABLE, || received.recv(fd))?;
+        let got = received.recv_ready(socket)?;
         if let Some((queued, _)) = before
             && got > 0
             && let Some((left, buffer)) = crate::socket_utils::udp_receive_queue(socket)

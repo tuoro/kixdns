@@ -839,6 +839,31 @@ pub mod udp_batch {
             self
         }
 
+        /// 不等待地收 tokio 的 `socket` 现有的一批，返回收到几个；一个都没有时是 `WouldBlock`。没收满就是收空了，这时就让
+        /// tokio 去等下一个报文到，下一次来收的不用再进内核问一次：逐批收到 `EAGAIN` 才算收空的话，每一批没满的后面都
+        /// 跟着这样空收的一次。之后才到的报文是新的可读事件，不会被这一次清掉
+        /// Receives without waiting the batch tokio's `socket` now holds and returns how many came;
+        /// `WouldBlock` when none did. A batch not full means the socket ran empty, and tokio is
+        /// left to wait for the next datagram then, so the next call asks the kernel nothing:
+        /// were it empty only once a batch came back `EAGAIN`, every batch not full would be
+        /// followed by such an empty receive. A datagram arriving afterwards is a new readable
+        /// event, which this does not clear
+        pub fn recv_ready(&mut self, socket: &tokio::net::UdpSocket) -> io::Result<usize> {
+            use std::os::fd::AsRawFd;
+            let fd = socket.as_raw_fd();
+            self.count = 0;
+            let read = socket.try_io(tokio::io::Interest::READABLE, || match self.recv(fd)? {
+                got if got < N => Err(io::ErrorKind::WouldBlock.into()),
+                got => Ok(got),
+            });
+            match read {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && self.count > 0 => {
+                    Ok(self.count)
+                }
+                read => read,
+            }
+        }
+
         /// 不等待地收一批，返回收到几个；一个都没有时是 `WouldBlock`
         /// Receives one batch without waiting and returns how many came; `WouldBlock` when none did
         pub fn recv(&mut self, fd: RawFd) -> io::Result<usize> {
@@ -1351,6 +1376,41 @@ mod udp_batch_tests {
         let error = received.recv(server.as_raw_fd()).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
         assert!(received.get(0).is_none());
+    }
+
+    /// 经 tokio 收：满的一批后面还有，没满的一批就是收空了，再来收是 WouldBlock；之后才到的报文等到可读照样收得到，
+    /// 没有被收空时那一下清掉。以前每一批没满的后面都要再进内核收一次、拿到 EAGAIN 才算收空
+    /// Receiving through tokio: more follows a full batch, a batch not full means the socket ran
+    /// empty, and the next receive is WouldBlock; a datagram arriving after that is received once
+    /// readable all the same, not cleared along with the socket running empty. Every batch not
+    /// full used to be followed by one more receive in the kernel, empty only once that came
+    /// back EAGAIN
+    #[tokio::test]
+    async fn a_batch_not_full_means_the_socket_ran_empty() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let send = |k: usize| {
+            client
+                .send_to(&(k as u16).to_be_bytes(), server.local_addr().unwrap())
+                .unwrap();
+        };
+        (0..BATCH + 3).for_each(send);
+        let mut received = Received::default();
+        server.readable().await.unwrap();
+        assert_eq!(received.recv_ready(&server).unwrap(), BATCH);
+        assert_eq!(received.recv_ready(&server).unwrap(), 3);
+        assert_eq!(received.get(2).unwrap().0, (BATCH as u16 + 2).to_be_bytes());
+        let error = received.recv_ready(&server).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(received.get(0).is_none());
+
+        send(BATCH + 3);
+        tokio::time::timeout(Duration::from_secs(2), server.readable())
+            .await
+            .expect("the datagram arriving later is readable")
+            .unwrap();
+        assert_eq!(received.recv_ready(&server).unwrap(), 1);
+        assert_eq!(received.get(0).unwrap().0, (BATCH as u16 + 3).to_be_bytes());
     }
 
     /// 比接收缓冲长的报文截到缓冲那么长，和单收时一样 / A datagram longer than the buffer is cut to it, as for single receives
