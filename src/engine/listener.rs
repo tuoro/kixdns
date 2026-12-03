@@ -5,7 +5,7 @@
 //! timeout, and what when it cannot be. What each listener does under overload stays with it.
 
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use hickory_proto::rr::RecordType;
@@ -52,8 +52,24 @@ impl Engine {
     /// and the NOTIMP and FORMERR for a header that is no standard query (see
     /// `proto_utils::header_reply`). All three listeners come in through here
     pub fn on_the_spot(&self, packet: &[u8], peer: SocketAddr, reply: &mut BytesMut) -> OnTheSpot {
+        self.on_the_spot_at(packet, peer, reply, Instant::now())
+    }
+
+    /// 同 [`Self::on_the_spot`]，请求的时刻 `start` 已经知道：批量收的循环一个批次只读一次钟，批里每个报文都用它。
+    /// 批内先处理的更贴近真实到达时刻，后处理的把批内排队也算进耗时（面板的请求耗时和响应日志的 `latency_ms` 都含它）
+    /// As [`Self::on_the_spot`] with the request's moment `start` known already: the loop receiving
+    /// in batches reads the clock once a batch and every datagram in it uses that. The ones handled
+    /// earlier in the batch are closest to their arrival; the later ones carry the batch's queueing
+    /// in their latency too (the panel's request time and the response log's `latency_ms`)
+    pub(crate) fn on_the_spot_at(
+        &self,
+        packet: &[u8],
+        peer: SocketAddr,
+        reply: &mut BytesMut,
+        start: Instant,
+    ) -> OnTheSpot {
         let answer = if proto_utils::is_standard_query_header(packet) {
-            match self.handle_packet_fast(packet, peer) {
+            match self.handle_packet_fast_at(packet, peer, start) {
                 Some(FastPathResponse::Direct(answer)) => answer,
                 Some(FastPathResponse::CacheHit {
                     cached,
