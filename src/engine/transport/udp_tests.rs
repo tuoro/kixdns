@@ -445,6 +445,42 @@ fn a_connection_reset_on_receive_reads_on_at_once_and_quietly() {
     assert!(lines.iter().all(|line| line.contains("WARN")), "{lines:?}");
 }
 
+/// 一个 socket 上一起到的好几个回答，一个不落地交给各自的查询，之后单独到的也照样收得到。Linux 上一次收一批，没收满就算
+/// 收空了、不再多收一次来问（见 `receive_replies`）：这里的 9 个是两批满的加一批没满的。以前是一个一个收
+/// Several replies arriving together on one socket each reach their query, and so does one
+/// arriving alone afterwards. Linux takes a batch at a time and takes one not full for the socket
+/// run empty, with no further receive to ask (see `receive_replies`): the 9 here are two full
+/// batches and one not. They used to be received one by one
+#[tokio::test]
+async fn replies_arriving_together_all_reach_their_queries() {
+    const TOGETHER: usize = 9;
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream = udp.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        // 头一批攒齐了一起回，之后来一个回一个 / The first batch is answered together once it is all
+        // here, each one after it as it comes
+        let (mut held, mut answered_from) = (Vec::new(), TOGETHER);
+        while let Ok((n, src)) = udp.recv_from(&mut buf).await {
+            held.push((echo_answer(&buf[..n]), src));
+            if held.len() >= answered_from {
+                answered_from = 1;
+                for (answer, src) in held.drain(..) {
+                    udp.send_to(&answer, src).await.expect("answer sent");
+                }
+            }
+        }
+    });
+    let client = UdpClient::new(1).expect("create UDP client");
+    let ask = async |name: String| {
+        let query = udp_test_query(&name);
+        let answer = client.send(&query, &upstream, Duration::from_secs(5)).await;
+        assert_eq!(answer.expect("query answered")[12..], query[12..], "{name}");
+    };
+    futures::future::join_all((0..TOGETHER).map(|k| ask(format!("together{k}.example.")))).await;
+    ask("alone.example.".into()).await;
+}
+
 /// 查询超时以后，它在 UDP socket 的 inflight 表里的那一条已经删掉（TCP 的 pending 表见 `stream_tests`）
 /// Once a query times out, its entry is gone from the UDP socket's inflight map (the TCP
 /// connection's pending map is in `stream_tests`)

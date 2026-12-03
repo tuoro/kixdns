@@ -795,42 +795,47 @@ pub mod udp_batch {
         }
     }
 
-    /// 一批收到的报文 / One batch of received datagrams
-    pub struct Received {
+    /// 一批收到的报文：最多 `N` 个，各有 `SIZE` 字节的缓冲，更长的报文被截断
+    /// One batch of received datagrams: `N` at most, each with a buffer of `SIZE` bytes, a longer
+    /// datagram cut
+    pub struct Datagrams<const N: usize, const SIZE: usize> {
         bufs: Box<[u8]>,
-        lens: [usize; BATCH],
-        raw: [libc::sockaddr_storage; BATCH],
-        raw_lens: [libc::socklen_t; BATCH],
+        lens: [usize; N],
+        raw: [libc::sockaddr_storage; N],
+        raw_lens: [libc::socklen_t; N],
         /// 每个报文的控制消息，里面是它发到的本机地址；不要本机地址时没有（见 `with_local_addresses`）
         /// Each datagram's control messages, which hold the local address it was sent to; none
         /// when local addresses are not wanted (see `with_local_addresses`)
-        controls: Option<Box<[Control; BATCH]>>,
-        control_lens: [usize; BATCH],
+        controls: Option<Box<[Control; N]>>,
+        control_lens: [usize; N],
         count: usize,
     }
 
-    impl Default for Received {
+    /// 监听的 socket 收到的一批查询 / One batch of queries received on a listening socket
+    pub type Received = Datagrams<BATCH, RECV_SIZE>;
+
+    impl<const N: usize, const SIZE: usize> Default for Datagrams<N, SIZE> {
         fn default() -> Self {
             Self {
                 // 页按用到才占内存：空闲时只碰第一个报文的缓冲 / Pages take memory only once touched: an idle worker touches the first buffer only
-                bufs: vec![0; BATCH * RECV_SIZE].into_boxed_slice(),
-                lens: [0; BATCH],
+                bufs: vec![0; N * SIZE].into_boxed_slice(),
+                lens: [0; N],
                 // SAFETY: sockaddr_storage 是普通 C 结构，全零是合法值 / SAFETY: a plain C struct, all zeroes is valid
                 raw: unsafe { zeroed() },
-                raw_lens: [0; BATCH],
+                raw_lens: [0; N],
                 controls: None,
-                control_lens: [0; BATCH],
+                control_lens: [0; N],
                 count: 0,
             }
         }
     }
 
-    impl Received {
+    impl<const N: usize, const SIZE: usize> Datagrams<N, SIZE> {
         /// 连同每个报文发到的本机地址一起收；socket 上要先开 [`receive_local_addresses`]
         /// Receives each datagram's local address along with it; the socket needs
         /// [`receive_local_addresses`] first
         pub fn with_local_addresses(mut self) -> Self {
-            self.controls = Some(Box::new([[0; 8]; BATCH]));
+            self.controls = Some(Box::new([[0; 8]; N]));
             self
         }
 
@@ -839,13 +844,13 @@ pub mod udp_batch {
         pub fn recv(&mut self, fd: RawFd) -> io::Result<usize> {
             self.count = 0;
             // SAFETY: iovec 和 mmsghdr 是普通 C 结构，全零是合法值 / SAFETY: plain C structs, all zeroes is valid
-            let mut iovs: [libc::iovec; BATCH] = unsafe { zeroed() };
-            let mut hdrs: [libc::mmsghdr; BATCH] = unsafe { zeroed() };
-            let (bufs, _) = self.bufs.as_chunks_mut::<RECV_SIZE>();
+            let mut iovs: [libc::iovec; N] = unsafe { zeroed() };
+            let mut hdrs: [libc::mmsghdr; N] = unsafe { zeroed() };
+            let (bufs, _) = self.bufs.as_chunks_mut::<SIZE>();
             for (k, buf) in bufs.iter_mut().enumerate() {
                 iovs[k] = libc::iovec {
                     iov_base: buf.as_mut_ptr().cast(),
-                    iov_len: RECV_SIZE,
+                    iov_len: SIZE,
                 };
                 let hdr = &mut hdrs[k].msg_hdr;
                 hdr.msg_name = (&mut self.raw[k] as *mut libc::sockaddr_storage).cast();
@@ -857,13 +862,13 @@ pub mod udp_batch {
                     hdr.msg_controllen = size_of::<Control>() as _;
                 }
             }
-            // SAFETY: 每个头指向的缓冲和地址都属于 self，活到调用结束；内核最多写 BATCH 个
-            // SAFETY: every header points at buffers and addresses owned by self that outlive the call; the kernel fills at most BATCH
+            // SAFETY: 每个头指向的缓冲和地址都属于 self，活到调用结束；内核最多写 N 个
+            // SAFETY: every header points at buffers and addresses owned by self that outlive the call; the kernel fills at most N
             let got = unsafe {
                 libc::recvmmsg(
                     fd,
                     hdrs.as_mut_ptr(),
-                    BATCH as libc::c_uint,
+                    N as libc::c_uint,
                     libc::MSG_DONTWAIT as _,
                     std::ptr::null_mut(),
                 )
@@ -893,9 +898,9 @@ pub mod udp_batch {
                 return None;
             }
             let addr = socket_addr(&self.raw[k])?;
-            let start = k * RECV_SIZE;
+            let start = k * SIZE;
             Some((
-                &self.bufs[start..start + self.lens[k].min(RECV_SIZE)],
+                &self.bufs[start..start + self.lens[k].min(SIZE)],
                 Peer {
                     raw: self.raw[k],
                     raw_len: self.raw_lens[k],
