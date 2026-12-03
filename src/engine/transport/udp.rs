@@ -115,25 +115,13 @@ fn after_recv_error(idx: usize, error: &std::io::Error) -> Option<Duration> {
     Some(Duration::from_millis(100))
 }
 
-thread_local! {
-    /// 收 UDP 回答的缓冲，每个线程一块，容得下最大的 DNS 报文：EDNS 允许把 UDP 应答协商到 65535 字节，比缓冲区长的数据报
-    /// 会被悄悄截掉尾部。不跟着 socket 走：每个 socket 各带一块的话，默认 64 个 socket 常驻内存多约 1 MiB，换 socket
-    /// 时还要重新分配
-    /// The buffer UDP replies are received into, one per thread, holding the largest DNS message:
-    /// EDNS lets a UDP answer be negotiated up to 65535 bytes, and a datagram longer than the
-    /// buffer loses its tail without notice. It goes with no socket: one each would keep some 1 MiB
-    /// more resident with the default 64 sockets, allocated again whenever a socket is replaced
-    static UDP_RECEIVED: std::cell::RefCell<Box<[u8]>> =
-        std::cell::RefCell::new(vec![0; MAX_DNS_MESSAGE_SIZE].into_boxed_slice());
-}
-
 /// 把从 `src` 收到的数据报 `reply` 交给等着它的查询：ID 对得上在途的条目、来自它问的地址、而且回答的是它的问题（RFC 5452
-/// §9.1，见 `answers_query`）时，换回客户端的 ID，拷出一份正好大小的交过去；对不上的留着条目接着等真的回答
+/// §9.1，见 `answers_query`）时，拷出一份正好大小的，换回客户端的 ID 交过去；对不上的留着条目接着等真的回答
 /// Hands the datagram `reply` received from `src` to the query waiting for it: when the ID
 /// matches an entry in flight, it comes from the address that entry asked, and it answers that
-/// question (RFC 5452 §9.1, see `answers_query`), the client's ID is put back and a copy of
-/// exactly its size handed over; one that does not match leaves the entry waiting for the real reply
-fn hand_over_udp_reply(idx: usize, inflight: &UdpInflightMap, reply: &mut [u8], src: SocketAddr) {
+/// question (RFC 5452 §9.1, see `answers_query`), a copy of exactly its size is handed over with
+/// the client's ID put back; one that does not match leaves the entry waiting for the real reply
+fn hand_over_udp_reply(idx: usize, inflight: &UdpInflightMap, reply: &[u8], src: SocketAddr) {
     let Some(id) = reply.get(..2).map(|id| u16::from_be_bytes([id[0], id[1]])) else {
         return;
     };
@@ -163,8 +151,9 @@ fn hand_over_udp_reply(idx: usize, inflight: &UdpInflightMap, reply: &mut [u8], 
         );
     } else {
         let (_, (original_id, _, _, tx)) = entry.remove_entry();
+        let mut reply = bytes::BytesMut::from(reply);
         reply[..2].copy_from_slice(&original_id.to_be_bytes());
-        if tx.send(Ok(Bytes::copy_from_slice(reply))).is_err() {
+        if tx.send(Ok(reply.freeze())).is_err() {
             tracing::debug!(
                 socket_idx = idx,
                 original_id,
@@ -173,6 +162,84 @@ fn hand_over_udp_reply(idx: usize, inflight: &UdpInflightMap, reply: &mut [u8], 
             );
         }
     }
+}
+
+/// Linux 上一次系统调用最多从一个 socket 收这么多个回答（见 [`receive_replies`]）。一个 socket 上一起到的很少多过一两个，
+/// 再多的下一次收；每一个要一份容得下最大报文的缓冲
+/// On Linux one system call takes this many replies from a socket at most (see
+/// [`receive_replies`]). Seldom do more than one or two arrive on a socket together, any further
+/// being taken by the next call; each needs a buffer holding the largest message
+#[cfg(target_os = "linux")]
+const REPLIES_AT_ONCE: usize = 4;
+
+/// 收 UDP 回答的缓冲：Linux 上是一批，别处是一个 / What UDP replies are received into: a batch on
+/// Linux, one buffer elsewhere
+#[cfg(target_os = "linux")]
+type UdpReceived = crate::socket_utils::udp_batch::Datagrams<REPLIES_AT_ONCE, MAX_DNS_MESSAGE_SIZE>;
+#[cfg(not(target_os = "linux"))]
+type UdpReceived = Box<[u8]>;
+
+thread_local! {
+    /// 收 UDP 回答的缓冲，每个线程一份，每个回答容得下最大的 DNS 报文：EDNS 允许把 UDP 应答协商到 65535 字节，比缓冲区长
+    /// 的数据报会被悄悄截掉尾部。不跟着 socket 走：每个 socket 各带一份的话，默认 64 个 socket 就常驻 64 份，换 socket
+    /// 时还要重新分配
+    /// What UDP replies are received into, one per thread, each reply with room for the largest
+    /// DNS message: EDNS lets a UDP answer be negotiated up to 65535 bytes, and a datagram longer
+    /// than the buffer loses its tail without notice. It goes with no socket: one each would keep
+    /// 64 of them resident with the default 64 sockets, allocated again whenever a socket is
+    /// replaced
+    #[cfg(target_os = "linux")]
+    static UDP_RECEIVED: std::cell::RefCell<UdpReceived> = Default::default();
+    #[cfg(not(target_os = "linux"))]
+    static UDP_RECEIVED: std::cell::RefCell<UdpReceived> =
+        std::cell::RefCell::new(vec![0; MAX_DNS_MESSAGE_SIZE].into_boxed_slice());
+}
+
+/// 不等待地收池里第 `idx` 个 socket 现有的回答，各自交给等它的查询（见 [`hand_over_udp_reply`]）；没有可收的了是
+/// `WouldBlock`。一次系统调用收一批（recvmmsg）：没收满就是收空了，当场报 `WouldBlock`，tokio 就此等下一个回答到，不用再
+/// 收一次来问。逐个收的话每个回答后面都跟着这样空收的一次
+/// Receives without waiting the replies socket `idx` of the pool now holds, each handed to the
+/// query waiting for it (see [`hand_over_udp_reply`]); `WouldBlock` with nothing more to receive.
+/// One system call takes a batch (recvmmsg): a batch not full means the socket ran empty, told as
+/// `WouldBlock` at once, so tokio waits for the next reply with no further receive to ask.
+/// Received one by one, every reply is followed by such an empty receive
+#[cfg(target_os = "linux")]
+fn receive_replies(
+    idx: usize,
+    socket: &tokio::net::UdpSocket,
+    inflight: &UdpInflightMap,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    socket.try_io(tokio::io::Interest::READABLE, || {
+        UDP_RECEIVED.with_borrow_mut(|received| {
+            let got = received.recv(socket.as_raw_fd())?;
+            for k in 0..got {
+                if let Some((reply, from)) = received.get(k) {
+                    hand_over_udp_reply(idx, inflight, reply, from.addr());
+                }
+            }
+            if got < REPLIES_AT_ONCE {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            Ok(())
+        })
+    })
+}
+
+/// 不等待地收池里第 `idx` 个 socket 的一个回答，交给等它的查询（见 [`hand_over_udp_reply`]）；没有可收的是 `WouldBlock`
+/// Receives without waiting one reply from socket `idx` of the pool and hands it to the query
+/// waiting for it (see [`hand_over_udp_reply`]); `WouldBlock` with none to receive
+#[cfg(not(target_os = "linux"))]
+fn receive_replies(
+    idx: usize,
+    socket: &tokio::net::UdpSocket,
+    inflight: &UdpInflightMap,
+) -> std::io::Result<()> {
+    UDP_RECEIVED.with_borrow_mut(|buf| {
+        let (len, src) = socket.try_recv_from(buf)?;
+        hand_over_udp_reply(idx, inflight, &buf[..len], src);
+        Ok(())
+    })
 }
 
 /// 池里的 socket 各在一个位置上，换成新的见 [`UdpClient::note_sent`] / The pool's sockets each in a place
@@ -274,11 +341,7 @@ impl UdpClient {
                 // Readable first, then received into this thread's buffer at once: the socket carries no
                 // buffer of its own, and replacing it allocates none
                 let received = match socket.readable().await {
-                    Ok(()) => UDP_RECEIVED.with_borrow_mut(|buf| {
-                        let (len, src) = socket.try_recv_from(buf)?;
-                        hand_over_udp_reply(idx, &inflight, &mut buf[..len], src);
-                        Ok(())
-                    }),
+                    Ok(()) => receive_replies(idx, &socket, &inflight),
                     Err(error) => Err(error),
                 };
                 match received {
