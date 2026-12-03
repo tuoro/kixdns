@@ -1029,11 +1029,16 @@ pub mod udp_batch {
                     hdr.msg_controllen = len as _;
                 }
             }
+            // 直接做 sendmmsg 系统调用：musl 在 64 位上的同名函数是一个一个 sendmsg，一批就白攒了。它那样做是因为
+            // 自己的 msghdr、cmsghdr 比内核的多出填充；这里的头和控制消息都从全零写起，填充是零，和内核的布局一样
+            // The sendmmsg system call is made directly: musl's function of that name on 64-bit is one
+            // sendmsg after another, which undoes the batch. It does so because its msghdr and cmsghdr
+            // have padding the kernel's do not; the headers and control messages here start from all
+            // zeroes, so the padding is zero and the layout is the kernel's
             // SAFETY: 内核只读这些缓冲和地址，它们属于 self，活到调用结束
             // SAFETY: the kernel only reads these buffers and addresses, owned by self and alive for the call
-            let sent = unsafe {
-                libc::sendmmsg(fd, hdrs.as_mut_ptr(), peers.len() as libc::c_uint, 0 as _)
-            };
+            let sent =
+                unsafe { libc::syscall(libc::SYS_sendmmsg, fd, hdrs.as_mut_ptr(), peers.len(), 0) };
             if sent < 0 {
                 return Err(io::Error::last_os_error());
             }
