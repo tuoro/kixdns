@@ -140,6 +140,14 @@ impl Engine {
         matched_rules: Option<&[Arc<str>]>,
         decided_by_rule: bool,
     ) {
+        // 存进来了：这条 pipeline 的规则缓存从此刻起有东西可查（见 `RuntimePipeline::rule_cache_used`）
+        // It is stored: this pipeline's rule cache has something to answer from now on (see
+        // `RuntimePipeline::rule_cache_used`)
+        if let Some(pipeline) = self.state.load().pipeline.pipeline(question.pipeline_id) {
+            pipeline
+                .rule_cache_used
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let expires_at = Instant::now() + RULE_CACHE_MAX_AGE;
         self.rule_cache.insert(
             question.key,
@@ -172,7 +180,17 @@ impl Engine {
         // continue 以后接着求值时，得出的不是这个 pipeline 对这个名字的决策，所以既不读也不写规则缓存。后台刷新求值的
         // 是整条 pipeline：不读缓存，但照常写入决策。
         let whole_pipeline = resume_at == 0;
-        let allow_rule_cache_lookup = !background_refresh && whole_pipeline;
+        // 规则缓存里还从没存过这个 pipeline 的决定时（见 `worth_keeping`），查一次必然落空：纯转发的 pipeline 永远存不进。
+        // 有观察者时照旧查一次，让想看这次落空的事件照常报
+        // With no decision of this pipeline ever stored in the rule cache (see `worth_keeping`), a
+        // lookup must miss: a pipeline that only forwards never stores one. With an observer the
+        // lookup is made as before, so the event of that miss is reported as it was
+        let allow_rule_cache_lookup = !background_refresh
+            && whole_pipeline
+            && (pipeline
+                .rule_cache_used
+                .load(std::sync::atomic::Ordering::Relaxed)
+                || request.observed.is_some());
 
         if allow_rule_cache_lookup
             && let Some(record) = self.cached_decision(&question, Instant::now())

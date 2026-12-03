@@ -261,6 +261,14 @@ pub struct RuntimePipeline {
     /// beyond it goes to the full path anyway, and evaluating them on the fast path (a regex,
     /// GeoIP) would be work done twice
     pub last_precomputed: Option<usize>,
+    /// 规则缓存里是不是已经存过、或者从配置看能存这个 pipeline 的决定（见 `Engine::apply_rules` 里的 `worth_keeping`）。
+    /// 从配置看不能存时（全是转发的 pipeline），快速路径和完整路径都不去查：查一次必然落空。能存时从第一个请求起照常查，
+    /// 第一次真的存入以后置上
+    /// Whether the rule cache has been given, or by the configuration can be given, a decision of
+    /// this pipeline (see `worth_keeping` in `Engine::apply_rules`). When the configuration cannot
+    /// give one (a pipeline that only forwards), neither path looks, every lookup being a miss;
+    /// when it can, both look from the first request on, and the note is set once one is stored
+    pub rule_cache_used: Arc<std::sync::atomic::AtomicBool>,
     /// How the answer can depend on the requester: through this pipeline's rules,
     /// the rules along the response-jump paths its answer checks start, and the
     /// pipelines its rules jump to after an answer check may have continued.
@@ -616,10 +624,18 @@ impl RuntimePipelineConfig {
                 .iter()
                 .flat_map(|rule| rule.matchers.iter())
                 .any(|m| matches!(m.matcher, RuntimeMatcher::DomainRegex { .. }));
+            let last_precomputed = rules.iter().rposition(|rule| rule.precomputed().is_some());
+            // 有能当场决定的规则（静态应答、跳转）或者有正则时，规则缓存从第一个请求起就可能命中；都没有的 pipeline
+            // （全是转发）从第一个请求起就不用查，见 `rule_cache_used`
+            // With a rule that decides on the spot (a static answer, a jump), or with a regex, the
+            // rule cache may answer from the first request on; a pipeline without either (every rule
+            // forwards) has nothing to look up from the start, see `rule_cache_used`
+            let rule_cache_used = matches_regex || last_precomputed.is_some();
             pipelines.push(RuntimePipeline {
                 id,
                 index: advanced_rule::RuleIndex::of(&rules),
-                last_precomputed: rules.iter().rposition(|rule| rule.precomputed().is_some()),
+                last_precomputed,
+                rule_cache_used: Arc::new(std::sync::atomic::AtomicBool::new(rule_cache_used)),
                 rules,
                 // Filled in below, once every pipeline is known / 所有 pipeline 都建好后在下面填入
                 requester: RequesterScope::default(),

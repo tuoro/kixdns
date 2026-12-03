@@ -836,6 +836,7 @@ impl Engine {
             // `apply_rules`), and a decision kept there needs no rules evaluated. The fast path
             // used to evaluate the compiled rules first, for nothing when a forward was kept
             let cached = pipeline
+                .filter(|p| p.rule_cache_used.load(std::sync::atomic::Ordering::Relaxed))
                 .and_then(|p| self.cached_decision(&Self::rule_question(&state, p, &facts), start));
             let (next, hop) = if let Some(record) = cached {
                 match &record.entry.decision {
@@ -5671,6 +5672,12 @@ mod tests {
             RequesterKey::NONE,
         );
         let key = question.key;
+        // 这条 pipeline 的规则缓存里从此有东西可查（这里绕过了 `Engine::insert_rule_cache`）
+        // This pipeline's rule cache has something to answer from now on (this goes around
+        // `Engine::insert_rule_cache`)
+        engine.state.load().pipeline.pipelines[0]
+            .rule_cache_used
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         engine.rule_cache.insert(
             key,
             Arc::new(RuleCacheRecord {
