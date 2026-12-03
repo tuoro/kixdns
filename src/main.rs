@@ -543,7 +543,11 @@ async fn run_dns_server(
         });
     }
 
-    bound.serve(&engine, &mut all_handles);
+    bound.serve(
+        &engine,
+        &mut all_handles,
+        allocator_tuning::collect_when_idle,
+    )?;
 
     // 等待所有任务 / Wait for all tasks
     for h in all_handles {

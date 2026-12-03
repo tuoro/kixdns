@@ -37,7 +37,7 @@ version 可省略。settings、pipeline_select 和 pipelines 省略时分别使�
 | upstream_timeout_ms | 9000 | 单次上游操作超时；必须大于 0。UDP 转发等过这个上游最近最慢百分之一回答的用时还没有回答，会把查询再发一次（至少等 50 毫秒，最多等超时的三分之一；这个上游还没回答过时等三分之一），此后一整个超时里两次谁的回答先到用谁的。 |
 | request_timeout_ms | null | 整体请求超时；为 null 时使用 upstream_timeout_ms * 2.5，且不能小于 upstream_timeout_ms。 |
 | response_jump_limit | 10 | 一个查询最多跳转几次 Pipeline，请求阶段和响应阶段的跳转都算：请求阶段规则的跳转最多这么多次；回答动作头一次跳转起，回答动作里的跳转连同之后规则级的跳转另算，也最多这么多次；再跳就回 SERVFAIL。不能超过 64。 |
-| udp_pool_size | 64 | 出站 UDP socket 池大小。每个查询随机挑一个 socket、随机取 ID；一个 socket 发满 64 个查询、又用够 10 秒，就换成系统另挑端口的新 socket：端口用不了多久，查询再多，防火墙的连接跟踪每 10 秒也最多多出一池那么多条。不能超过 1024。 |
+| udp_pool_size | 64 | 出站 UDP socket 池大小。每个查询随机挑一个 socket、随机取 ID；一个 socket 发满 64 个查询、又用够 10 秒，就换成系统另挑端口的新 socket：端口用不了多久，查询再多，防火墙的连接跟踪每 10 秒也最多多出一池那么多条。Linux 和 FreeBSD 上 UDP 进来的查询不用这一池：每个 UDP worker 在自己的线程上有自己的一份，各是它的 worker 数分之一（往上取整），合起来再算一池。不能超过 1024。 |
 | tcp_pool_size | 64 | 每个上游最多几条 TCP 连接。平常只用第一条；它上面同时有 32 个以上查询没答完时，再来的查询才用后面的。不能超过 1024。 |
 | doh_pool_size | 8 | 上游不支持 HTTP/2、或设了 `HTTPS_PROXY` / `ALL_PROXY` 时，每个上游最多保留的 DoH 空闲连接数。支持 HTTP/2 的上游直连，每个工作线程最多一条，平常只用一条，忙起来的规则和 `tcp_pool_size` 一样。不能超过 1024。 |
 | doh_health_check_error_threshold | 3 | DoH 上游在建好的连接上连续出这么多次传输错误（超时、读写出错；连不上不算）以后，丢掉它的全部连接重新连：直连的连接断开，经代理或 HTTP/1.1 用的连接池重建；同一批一起断掉的请求只让它重连一次。0 表示不做这项检查。 |

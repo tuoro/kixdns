@@ -270,6 +270,13 @@ impl UdpClient {
         })
     }
 
+    /// 另建一个客户端，大小是这个的 `parts` 分之一（往上取整），socket 建在调用它的运行时里
+    /// Another client one `parts`-th the size of this one (rounded up), its sockets made in the
+    /// runtime calling this
+    pub(crate) fn share(&self, parts: usize) -> anyhow::Result<Self> {
+        Self::new(self.pool_size.div_ceil(parts))
+    }
+
     /// 建立一个地址族的完整 socket 池 / Build the whole socket pool of one family
     ///
     /// 先把所有 socket 建出来，全部成功之后才启动接收任务：中途失败时已经建好的

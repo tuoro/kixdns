@@ -343,6 +343,15 @@ async fn spawn_udp_echo_upstream(bind: &str) -> Option<String> {
     Some(addr)
 }
 
+/// 分出去的一份是池的几分之一，往上取整，至少一个 socket / A share is that fraction of the pool,
+/// rounded up, and never without a socket
+#[tokio::test]
+async fn a_share_of_the_pool_rounds_up() {
+    let client = UdpClient::new(8).expect("create UDP client");
+    assert_eq!(client.share(3).expect("a third").pool.len(), 3);
+    assert_eq!(client.share(16).expect("a sixteenth").pool.len(), 1);
+}
+
 /// v6 池此前无条件预建：默认 udp_pool_size=64 时，哪怕一个 IPv6 上游都没有
 /// 也要多占 64 个 socket 和 64 个任务。
 /// The v6 pool used to be built unconditionally: with the default

@@ -173,6 +173,17 @@ impl Engine {
         self
     }
 
+    /// 上游的 UDP socket 换成自己的一份，建在调用它的运行时里，大小是那个池的 `threads` 分之一：给在自己线程上跑的
+    /// UDP worker 用（见 `listeners::spawn_udp_thread`），查询发出去和回答收回来就都在这个线程上。别的照样共用
+    /// Swaps the upstream UDP sockets for a set of its own, made in the runtime calling this and
+    /// one `threads`-th of the pool in size: for a UDP worker running on its own thread (see
+    /// `listeners::spawn_udp_thread`), so that sending a query and receiving its reply both
+    /// happen on that thread. Everything else stays shared
+    pub(crate) fn with_own_udp_sockets(mut self, threads: usize) -> anyhow::Result<Self> {
+        self.udp_client = Arc::new(self.udp_client.share(threads)?);
+        Ok(self)
+    }
+
     fn build(
         cfg: RuntimePipelineConfig,
         listener_label: String,

@@ -744,7 +744,7 @@ async fn replies_come_from_the_address_asked(
     receive: impl FnOnce(Arc<UdpSocket>) -> tokio::task::JoinHandle<()>,
 ) {
     let (wildcard, client_at, asked) = addresses_asked();
-    let server = bind_udp_socket(wildcard).unwrap();
+    let server = UdpSocket::from_std(bind_udp_socket(wildcard).unwrap()).unwrap();
     let port = server.local_addr().unwrap().port();
     let worker = receive(Arc::new(server));
     for (id, mut to) in asked.into_iter().enumerate() {
@@ -812,7 +812,7 @@ async fn queued_and_refused_replies_leave_from_the_address_the_query_came_to() {
     use crate::socket_utils::LocalAddr;
 
     let (wildcard, client_at, addresses) = addresses_asked();
-    let server = bind_udp_socket(wildcard).unwrap();
+    let server = UdpSocket::from_std(bind_udp_socket(wildcard).unwrap()).unwrap();
     let mut asked = addresses[0];
     asked.set_port(server.local_addr().unwrap().port());
     let client = UdpSocket::bind(client_at).await.unwrap();
@@ -4105,12 +4105,55 @@ async fn a_udp_port_taken_by_another_program_cannot_be_bound() {
 #[tokio::test]
 async fn udp_workers_share_a_socket_where_the_kernel_does_not_spread_datagrams() {
     let bound = bind_udp_workers(SocketAddr::from(([127, 0, 0, 1], 0)), "IPv4", 3).unwrap();
-    let shared = bound
-        .sockets
-        .iter()
-        .all(|socket| Arc::ptr_eq(socket, &bound.sockets[0]));
-    assert_eq!(bound.sockets.len(), 3);
-    assert_eq!(shared, !crate::socket_utils::SPREADS_DATAGRAMS);
+    let own = if crate::socket_utils::SPREADS_DATAGRAMS {
+        3
+    } else {
+        1
+    };
+    assert_eq!((bound.sockets.len(), bound.workers), (own, 3));
+}
+
+/// 内核分报文的系统上 UDP worker 在自己的线程上答：转发的查询从它自己那份上游 socket 出去、回答收得回来，线程闲下来
+/// 时调用 `on_park`。别的系统上它是主运行时里的任务，一样答
+/// Where the kernel spreads datagrams a UDP worker answers on a thread of its own: a forwarded
+/// query leaves from its own share of the upstream sockets and the reply comes back, and
+/// `on_park` is called as the thread goes idle. Elsewhere it is a task on the main runtime,
+/// answering the same
+#[tokio::test]
+async fn a_udp_worker_answers_on_its_own_thread_where_the_kernel_spreads_datagrams() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static PARKED_ON_ITS_THREAD: AtomicBool = AtomicBool::new(false);
+
+    let upstream = spawn_slow_udp_upstream(Duration::ZERO).await;
+    let engine = engine_forwarding_to(upstream, serde_json::json!({}));
+    let udp = bind_udp_workers(SocketAddr::from(([127, 0, 0, 1], 0)), "IPv4", 1).unwrap();
+    let server = udp.sockets[0].local_addr().unwrap();
+    let bound = BoundListeners {
+        udp: vec![udp],
+        tcp: Vec::new(),
+        doh: None,
+        doh_error: None,
+    };
+    let mut tasks = Vec::new();
+    bound
+        .serve(&engine, &mut tasks, || {
+            if std::thread::current().name() == Some("udp-IPv4-0") {
+                PARKED_ON_ITS_THREAD.store(true, Ordering::Relaxed);
+            }
+        })
+        .unwrap();
+
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.send_to(&dns_query(), server).await.unwrap();
+    let mut buf = [0u8; 512];
+    let (len, _) = tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut buf))
+        .await
+        .expect("the worker answers")
+        .unwrap();
+    assert_eq!(buf[..len][..2], dns_query()[..2]);
+    let own_thread = crate::socket_utils::SPREADS_DATAGRAMS;
+    assert_eq!(tasks.is_empty(), own_thread);
+    assert_eq!(PARKED_ON_ITS_THREAD.load(Ordering::Relaxed), own_thread);
 }
 
 /// TCP 上放不进一个消息的回答（超过 65535 字节，长度前缀只有两个字节）换成只带问题的 SERVFAIL：以前不发，客户端一直等到超时
