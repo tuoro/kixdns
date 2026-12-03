@@ -1,0 +1,24 @@
+{
+  "version": "1.0",
+  "settings": {
+    "min_ttl": 30,
+    "bind_udp": "127.0.0.1:5400",
+    "bind_tcp": "127.0.0.1:5400",
+    "default_upstream": "127.0.0.1:5305",
+    "upstream_timeout_ms": 2000,
+    "flow_control_enabled": false
+  },
+  "pipelines": [
+    {
+      "id": "default",
+      "rules": [
+        {
+          "name": "default-forward",
+          "matchers": [{ "type": "any" }],
+          "actions": [{ "type": "forward", "upstream": null, "transport": "udp" }],
+          "response_matchers": []
+        }
+      ]
+    }
+  ]
+}

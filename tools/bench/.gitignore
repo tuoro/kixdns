@@ -1,0 +1,4 @@
+kxload/target/
+*.log
+# The root .gitignore ignores every Cargo.lock; keep the vendored tool crate's lock.
+!kxload/Cargo.lock
