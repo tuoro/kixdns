@@ -1036,7 +1036,8 @@ impl<'a> UdpAnswering<'a> {
     }
 
     /// 处理收到的一个报文。快速路径当场答得上的（见 `Engine::on_the_spot`）写进 `reply` 并返回 true，超过客户端上限的已经
-    /// 截断；要等上游的交给单独的任务，应答和太短的报文丢掉，都返回 false。
+    /// 截断；要等上游的交给单独的任务，应答和太短的报文丢掉，都返回 false。`now` 是请求进来的时刻：一批里的报文共用
+    /// 一个（见 `receive_in_batches`），逐个答的每个报文读一次。
     /// Handles one received datagram. What the fast path answers on the spot (see
     /// `Engine::on_the_spot`) is written to `reply`, already cut to the client's limit, and gives
     /// true; a query that waits on an upstream goes to its own task and a response or a message
