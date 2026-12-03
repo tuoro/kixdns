@@ -153,3 +153,98 @@ async fn of_pipelines_sharing_an_id_the_first_answers_on_either_path() {
         assert_eq!([first_a(&fast), first_a(&full)], [Some(first); 2], "{how}");
     }
 }
+
+/// 本机假上游作答的地址 / The address the local fake upstream answers with
+const ANSWERED: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 0, 2, 53);
+
+/// 纯转发的 pipeline 不查规则缓存：绕过 `insert_rule_cache` 塞进去的静态决定，快速路径和完整路径都不拿它作答，
+/// 完整路径照规则转发，拿到本机上游的答案
+/// A pipeline that only forwards does not look in the rule cache: a static decision put there behind
+/// `insert_rule_cache`'s back answers neither the fast path nor the full path, which forwards as its
+/// rules say and gets the local upstream's answer
+#[tokio::test]
+async fn a_pipeline_that_only_forwards_never_takes_a_kept_decision() {
+    let upstream = crate::engine::test_support::answering_upstream(ANSWERED, 60).await;
+    let engine = engine_from(json!({
+        "settings": counting_settings(json!({})),
+        "pipelines": [{ "id": "main", "rules": [{
+            "name": "fwd",
+            "matchers": [{ "type": "any" }],
+            "actions": [{ "type": "forward", "upstream": upstream.address }],
+        }]}]
+    }));
+    let state = engine.state.load_full();
+    let facts = RequestFacts {
+        client_ip: peer().ip(),
+        ..RequestFacts::a_query("name.test")
+    };
+    let question = Engine::rule_question(&state, &state.pipeline.pipelines[0], &facts);
+    let key = question.key;
+    engine.rule_cache.insert(
+        key,
+        Arc::new(crate::engine::rules::RuleCacheRecord {
+            entry: crate::engine::rules::RuleCacheEntry::new(
+                &question,
+                Decision::Static {
+                    rcode: ResponseCode::NXDomain,
+                    answers: Vec::new(),
+                },
+                std::time::Instant::now() + crate::engine::rules::RULE_CACHE_MAX_AGE,
+            ),
+            matched_rules: None,
+            decided_by_rule: true,
+        }),
+    );
+    let packet = query("name.test.");
+    assert!(
+        matches!(
+            engine.handle_packet_fast(&packet, peer()),
+            Some(FastPathResponse::AsyncNeeded(_))
+        ),
+        "the fast path answered from a decision it does not look for"
+    );
+    let reply = ask_fast_path_first(&engine, &packet, peer())
+        .await
+        .expect("answered");
+    assert_eq!(first_a(&reply), Some(ANSWERED));
+}
+
+/// 只记下规则缓存查找的观察者 / An observer noting rule-cache lookups
+#[derive(Default)]
+struct CacheLookups(std::sync::Mutex<Vec<bool>>);
+
+impl crate::observe::EngineObserver for CacheLookups {
+    fn rule_cache_lookup(
+        &self,
+        _ctx: &crate::observe::RequestContext<'_>,
+        event: &crate::observe::RuleCacheLookup<'_>,
+    ) {
+        self.0.lock().unwrap().push(event.hit);
+    }
+}
+
+/// 纯转发的 pipeline 不查规则缓存，但完整路径照旧上报一次落空的查找：trace 和观察者不少一分事件
+/// A pipeline that only forwards does not look in the rule cache, yet the full path still reports one
+/// missed lookup: traces and observers lose no event
+#[tokio::test]
+async fn a_pipeline_that_only_forwards_still_reports_a_missed_rule_cache_lookup() {
+    let upstream = crate::engine::test_support::answering_upstream(ANSWERED, 60).await;
+    let lookups = Arc::new(CacheLookups::default());
+    let raw = json!({
+        "settings": counting_settings(json!({})),
+        "pipelines": [{ "id": "main", "rules": [{
+            "name": "fwd",
+            "matchers": [{ "type": "any" }],
+            "actions": [{ "type": "forward", "upstream": upstream.address }],
+        }]}]
+    });
+    let config: crate::config::PipelineConfig = serde_json::from_value(raw).expect("parse config");
+    let engine = Engine::builder(
+        crate::matcher::RuntimePipelineConfig::from_config(config).expect("build runtime config"),
+    )
+    .observer(lookups.clone())
+    .build()
+    .expect("engine");
+    let _ = ask(&engine, &query("name.test."), peer()).await;
+    assert_eq!(*lookups.0.lock().unwrap(), vec![false]);
+}

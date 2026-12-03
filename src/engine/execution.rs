@@ -847,6 +847,7 @@ impl Engine {
             // `apply_rules`), and a decision kept there needs no rules evaluated. The fast path
             // used to evaluate the compiled rules first, for nothing when a forward was kept
             let cached = pipeline
+                .filter(|p| p.keeps_decisions)
                 .and_then(|p| self.cached_decision(&Self::rule_question(&state, p, &facts), start));
             let (next, hop) = if let Some(record) = cached {
                 match &record.entry.decision {
@@ -5644,19 +5645,26 @@ mod tests {
         ));
     }
 
-    /// 一个查规则缓存才答得了的引擎（用到 GeoSite 的规则留给完整路径），观察者记下规则回答；连同往规则缓存里放一条
-    /// `ip.test` 静态决定的办法，交回它的键
-    /// An engine that answers only from the rule cache (a rule using GeoSite is left to the full path), with
-    /// an observer noting rules' answers; and a way of putting a static decision for `ip.test` in the rule
-    /// cache, giving its key
+    /// 一个查规则缓存才答得了的引擎（用到 GeoSite 的规则留给完整路径；带正则的那条让这条 pipeline 会查规则缓存），观察者
+    /// 记下规则回答；连同往规则缓存里放一条 `ip.test` 静态决定的办法，交回它的键
+    /// An engine that answers only from the rule cache (a rule using GeoSite is left to the full path; the regex
+    /// one is what makes this pipeline consult the rule cache), with an observer noting rules' answers; and a way
+    /// of putting a static decision for `ip.test` in the rule cache, giving its key
     fn rule_cache_engine(observer: Arc<dyn EngineObserver>) -> Engine {
         let raw = serde_json::json!({
             "settings": { "default_upstream": DEAD_UPSTREAM },
-            "pipelines": [{ "id": "main", "rules": [{
-                "name": "geo",
-                "matchers": [{ "type": "geo_site", "value": "nosuchtag" }],
-                "actions": [{ "type": "forward", "upstream": DEAD_UPSTREAM }],
-            }] }]
+            "pipelines": [{ "id": "main", "rules": [
+                {
+                    "name": "geo",
+                    "matchers": [{ "type": "geo_site", "value": "nosuchtag" }],
+                    "actions": [{ "type": "forward", "upstream": DEAD_UPSTREAM }],
+                },
+                {
+                    "name": "regex",
+                    "matchers": [{ "type": "domain_regex", "value": "^regex\\.test$" }],
+                    "actions": [{ "type": "forward", "upstream": DEAD_UPSTREAM }],
+                },
+            ] }]
         });
         let config: crate::config::PipelineConfig =
             serde_json::from_value(raw).expect("parse config");

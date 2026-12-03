@@ -164,7 +164,6 @@ impl Engine {
             ..
         } = *request;
         // 1. Check Rule Cache
-        let question = Self::rule_question(state, pipeline, facts);
         // Resuming after a continue, this evaluation does not give the pipeline's decision
         // for the name, so it neither reads nor writes the rule cache. A background refresh
         // evaluates the whole pipeline: it does not read the cache but still writes its
@@ -172,10 +171,18 @@ impl Engine {
         // continue 以后接着求值时，得出的不是这个 pipeline 对这个名字的决策，所以既不读也不写规则缓存。后台刷新求值的
         // 是整条 pipeline：不读缓存，但照常写入决策。
         let whole_pipeline = resume_at == 0;
+        // 规则缓存只给会存决定的 pipeline 用（见 `RuntimePipeline::keeps_decisions`）：纯转发的 pipeline 存不进，
+        // 规则缓存的问题都不必算
+        // The rule cache serves only a pipeline that may store decisions (see
+        // `RuntimePipeline::keeps_decisions`): one that only forwards never stores, so its rule
+        // question need not even be built
+        let question = (whole_pipeline && pipeline.keeps_decisions)
+            .then(|| Self::rule_question(state, pipeline, facts));
         let allow_rule_cache_lookup = !background_refresh && whole_pipeline;
 
         if allow_rule_cache_lookup
-            && let Some(record) = self.cached_decision(&question, Instant::now())
+            && let Some(question) = &question
+            && let Some(record) = self.cached_decision(question, Instant::now())
         {
             if let Some((observer, ctx)) = request.observed {
                 report_rule_cache_hit(observer, ctx, &pipeline.id, &record, false);
@@ -243,9 +250,9 @@ impl Engine {
         // on a hit, and the log action would no longer record those queries
         let worth_keeping =
             !logged && (pipeline.matches_regex || !matches!(decision, Decision::Forward { .. }));
-        if whole_pipeline && worth_keeping {
+        if worth_keeping && let Some(question) = &question {
             self.insert_rule_cache(
-                &question,
+                question,
                 decision.clone(),
                 request.observed.map(|_| &matched_rules[..]),
                 decided_by_rule,
