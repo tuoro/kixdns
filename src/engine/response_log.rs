@@ -17,6 +17,11 @@ pub(crate) struct ResponseInfo {
     pub pipeline: Option<Arc<str>>,
     pub upstream: Option<Source>,
     pub cache_hit: bool,
+    /// 这条日志写不写（见 [`ResponseLog::with_pipeline`]）：不写时 [`ResponseInfo::served_from_cache`]
+    /// 连上游的引用计数都不动
+    /// Whether this record is written (see [`ResponseLog::with_pipeline`]): when it is not,
+    /// [`ResponseInfo::served_from_cache`] does not even touch the upstream's reference count
+    enabled: bool,
 }
 
 /// 应答从哪里来，记在响应日志的 upstream 里。规则给的、等到的两种是固定的名字，不必每个请求都为它分配一个 `Arc<str>`
@@ -46,6 +51,12 @@ impl ResponseInfo {
     /// The answer comes from the cached `hit`: its upstream is the source, or
     /// [`Source::Static`] for a local answer the rules gave
     pub(crate) fn served_from_cache(&mut self, hit: &crate::cache::CacheEntry) {
+        // 日志不写时没人看这几样：上游的 Arc 在全 worker 共用，动它一次就是所有核都写的引用计数加减
+        // Nobody looks at these when the record is not written: the upstream's Arc is shared by
+        // every worker, and touching it costs a reference count every core writes up and down
+        if !self.enabled {
+            return;
+        }
         self.cache_hit = true;
         self.upstream = Some(
             hit.upstream
@@ -93,6 +104,7 @@ impl<'a> ResponseLog<'a> {
             && tracing::enabled!(target: "kixdns::engine::phases", tracing::Level::INFO);
         Self {
             info: ResponseInfo {
+                enabled,
                 pipeline: enabled.then(pipeline),
                 ..Default::default()
             },
