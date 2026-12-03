@@ -52,17 +52,45 @@ pub const UDP_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 const UDP_BUFFER_FALLBACK: usize = 1024 * 1024;
 
 /// 把 UDP socket 的收发缓冲设成 [`UDP_BUFFER_SIZE`]；系统不许就退到 [`UDP_BUFFER_FALLBACK`]，再不许就留着系统默认的。
-/// 不许时整个进程只记一条 warn：上游的 UDP 池每发几十个查询就换一个 socket，每个都记就一直在记
+/// 不许时整个进程只记一条 warn：上游的 UDP 池每发几十个查询就换一个 socket，每个都记就一直在记。Linux 上被系统截短时
+/// 记一条 info
 /// Sets a UDP socket's send and receive buffers to [`UDP_BUFFER_SIZE`]; where the system refuses
 /// that, to [`UDP_BUFFER_FALLBACK`], and failing that the system's default stays. A refusal logs
 /// one warn for the whole process: the upstream UDP pool replaces a socket every few dozen
-/// queries, and logging each would log all along
+/// queries, and logging each would log all along. On Linux a size the system cut logs one info
 pub fn set_udp_buffers(socket: &Socket) {
     static REFUSED: std::sync::Once = std::sync::Once::new();
     set_udp_buffer(&REFUSED, "receive", |size| {
         socket.set_recv_buffer_size(size)
     });
     set_udp_buffer(&REFUSED, "send", |size| socket.set_send_buffer_size(size));
+    // Linux 不拒绝，只悄悄按 net.core.rmem_max、wmem_max 截短，默认 212992，接收的放得下四百多个小查询：头一个 socket 上
+    // 看一眼实际拿到多少，截短了说一次。不用 SO_RCVBUFFORCE 越过上限：那要 CAP_NET_ADMIN，systemd unit 和 Docker 默认
+    // 都不给，有的只是以 root 运行的路由器，那里内存最紧，也最用不着（量过：每秒十几万个未命中成拨到时才丢得出包）
+    // Linux refuses nothing and quietly cuts the size to net.core.rmem_max and wmem_max, 212992
+    // by default, the receive buffer then holding four hundred odd small queries: the first
+    // socket is looked at for what it really got, and a cut is told once. SO_RCVBUFFORCE would
+    // go past the limit but needs CAP_NET_ADMIN, which neither the systemd unit nor Docker
+    // grants by default; only a router running as root has it, where memory is tightest and the
+    // need least (measured: datagrams drop only with over a hundred thousand misses a second
+    // arriving in bursts)
+    #[cfg(target_os = "linux")]
+    {
+        static LOOKED: std::sync::Once = std::sync::Once::new();
+        LOOKED.call_once(|| {
+            // 内核把设的值翻倍当上限，读回来的是翻倍以后的 / The kernel doubles what is set for its limit, and that is what reads back
+            let got = |size: io::Result<usize>| size.map_or(UDP_BUFFER_SIZE, |size| size / 2);
+            let receive = got(socket.recv_buffer_size());
+            let send = got(socket.send_buffer_size());
+            if receive < UDP_BUFFER_SIZE || send < UDP_BUFFER_SIZE {
+                tracing::info!(
+                    receive,
+                    send,
+                    "the system cuts the UDP buffers (bytes) below the 4 MiB asked for; net.core.rmem_max and net.core.wmem_max at 4194304 lift that"
+                );
+            }
+        });
+    }
 }
 
 /// 用 `set` 设 `side` 那一边的缓冲（见 [`set_udp_buffers`]），不许时经 `refused` 只记一次
