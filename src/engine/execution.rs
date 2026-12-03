@@ -585,16 +585,16 @@ impl Engine {
     /// 同上，请求的时刻 `start` 已经知道（批量收的循环一个批次只读一次钟，见 [`Engine::on_the_spot_at`]）
     /// The same with the request's moment `start` known already (the loop receiving in batches reads
     /// the clock once a batch, see [`Engine::on_the_spot_at`])
-    pub fn handle_packet_fast_at(
+    pub(crate) fn handle_packet_fast_at(
         &self,
         packet: &[u8],
         peer: SocketAddr,
         start: Instant,
     ) -> Option<FastPathResponse> {
         let peer = client_address(peer);
-        // 这个请求的时刻只读这一次：查缓存、算 TTL、上报都用它，答完才再读一次算耗时
-        // The request's moment is read once, here: the cache lookup, the TTL and the report all use
-        // it, and only the latency reads the clock again once answered
+        // 请求的时刻由调用方读好传进来：查缓存、算 TTL、上报都用它，答完才再读一次算耗时
+        // The request's moment is read by the caller and passed in: the cache lookup, the TTL and the
+        // report all use it, and only the latency reads the clock again once answered
         // Quick parsing, avoiding full Message parsing and massive allocations / 快速解析，避免完整 Message 解析和大量分配
         // Use stack buffer to avoid String allocation / 使用栈上缓冲区避免 String 分配
         let mut qname_buf = [0u8; 256];

@@ -652,10 +652,6 @@ struct UdpAnswering<'a> {
     local_addresses: bool,
     /// 自适应流控：每 100 个请求检查一次是否需要调整 permits / Adaptive flow control: check if adjustment needed every 100 requests
     request_count: u32,
-    /// 这一批报文的时刻：批量收的循环每批读一次钟，批里每个报文都用它（见 [`Self::stamp`]）
-    /// The moment of this batch: the loop receiving in batches reads the clock once a batch and
-    /// every datagram in it uses that (see [`Self::stamp`])
-    now: Instant,
     /// socket 上次收空的时刻，流控靠它判断内核忙不忙 / When the socket last ran empty, by which flow control tells whether the kernel is busy
     emptied_at: Instant,
     /// 上次收空以后看过几次接收缓冲 / How many times the receive buffer was looked at since the socket last ran empty
@@ -816,7 +812,6 @@ impl<'a> UdpAnswering<'a> {
                 .local_addr()
                 .is_ok_and(|bound| bound.ip().is_unspecified()),
             request_count: 0,
-            now: Instant::now(),
             emptied_at: Instant::now(),
             checks_since_empty: 0,
             buffer_shrunk: false,
@@ -1040,27 +1035,21 @@ impl<'a> UdpAnswering<'a> {
         }
     }
 
-    /// 记下这一批报文的时刻。批量收的循环每批调一次，逐个收的循环每包调一次（和以前一样）
-    /// Notes the moment of this batch. The loop receiving in batches calls it once a batch, the
-    /// one receiving one by one once a datagram (as before)
-    #[inline]
-    fn stamp(&mut self) {
-        self.now = Instant::now();
-    }
-
-    /// 这一批报文的时刻（见 [`Self::stamp`]）/ The moment of this batch (see [`Self::stamp`])
-    #[inline]
-    fn batch_now(&self) -> Instant {
-        self.now
-    }
-
     /// 处理收到的一个报文。快速路径当场答得上的（见 `Engine::on_the_spot`）写进 `reply` 并返回 true，超过客户端上限的已经
     /// 截断；要等上游的交给单独的任务，应答和太短的报文丢掉，都返回 false。
     /// Handles one received datagram. What the fast path answers on the spot (see
     /// `Engine::on_the_spot`) is written to `reply`, already cut to the client's limit, and gives
     /// true; a query that waits on an upstream goes to its own task and a response or a message
-    /// too short is dropped, both giving false.
-    fn answer(&mut self, packet: &[u8], to: impl Into<ReplyTo>, reply: &mut BytesMut) -> bool {
+    /// too short is dropped, both giving false. `now` is when the request came in: the same for
+    /// every datagram of one batch (see `receive_in_batches`), read per datagram where one is
+    /// answered at a time.
+    fn answer(
+        &mut self,
+        packet: &[u8],
+        to: impl Into<ReplyTo>,
+        reply: &mut BytesMut,
+        now: Instant,
+    ) -> bool {
         let to = to.into();
         let peer = to.peer;
         self.request_count += 1;
@@ -1068,10 +1057,7 @@ impl<'a> UdpAnswering<'a> {
             self.request_count = 0;
             self.shrink_buffer_if_overflowing();
         }
-        match self
-            .engine
-            .on_the_spot_at(packet, peer, reply, self.batch_now())
-        {
+        match self.engine.on_the_spot_at(packet, peer, reply, now) {
             OnTheSpot::Reply => {}
             // 要等上游的放进它自己的任务，带着快速路径解析出的内容 / One that waits on an upstream goes to
             // its own task, with what the fast path parsed
@@ -1158,12 +1144,12 @@ async fn receive_in_batches(
             received_in_row = RECEIVED_BEFORE_YIELD;
         } else {
             // 这一批的时刻只读一次，批里每个报文都用它 / The batch's moment is read once, every datagram using it
-            answering.stamp();
+            let now = Instant::now();
             for k in 0..got {
                 let Some((packet, peer)) = received.get(k) else {
                     continue;
                 };
-                if answering.answer(packet, peer, replies.next_buf()) {
+                if answering.answer(packet, peer, replies.next_buf(), now) {
                     replies.push(peer);
                 }
             }
@@ -1391,12 +1377,13 @@ impl TakingTurns {
     ) {
         self.reading.reads = 0;
         self.begin_batch(answering);
-        answering.stamp();
+        // 这一批的时刻只读一次，批里每个报文都用它 / The batch's moment is read once, every datagram using it
+        let now = Instant::now();
         for _ in 0..udp_batch::BATCH {
             let Some((packet, peer)) = self.next(answering) else {
                 return;
             };
-            if answering.answer(&packet, peer, replies.next_buf()) {
+            if answering.answer(&packet, peer, replies.next_buf(), now) {
                 replies.push(peer);
             }
         }
@@ -1444,12 +1431,12 @@ impl Turns<ReplyTo> {
     /// 轮流答一批（见 `Turns::next`）/ Answers a batch in turn (see `Turns::next`)
     async fn answer_in_turn(&mut self, answering: &mut UdpAnswering<'_>, reply: &mut BytesMut) {
         self.begin_batch(answering);
-        answering.stamp();
         for _ in 0..ONE_BY_ONE_TURN {
             let Some((packet, to)) = self.next(answering) else {
                 return;
             };
-            if answering.answer(&packet, to, reply)
+            // 中间有 await，每个报文自己读一次钟 / There are awaits in between, so each datagram reads the clock
+            if answering.answer(&packet, to, reply, Instant::now())
                 && let Err(error) = send_udp_datagram(answering.socket, reply, to).await
             {
                 debug!(peer = %to.peer, %error, response_len = reply.len(), "failed to send UDP response");
@@ -1568,8 +1555,7 @@ async fn receive_one_by_one_reading_drops(
             }
             Err(_) => continue,
         };
-        answering.stamp();
-        if answering.answer(&buf[..len], to, &mut reply)
+        if answering.answer(&buf[..len], to, &mut reply, Instant::now())
             && let Err(error) = send_udp_datagram(socket, &reply, to).await
         {
             debug!(peer = %to.peer, %error, response_len = reply.len(), "failed to send UDP response");

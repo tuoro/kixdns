@@ -72,7 +72,6 @@ pub(crate) struct ResponseLog<'a> {
     qtype: RecordType,
     peer: SocketAddr,
     start: Instant,
-    enabled: bool,
     rcode: Option<ResponseCode>,
     answered: bool,
 }
@@ -112,7 +111,6 @@ impl<'a> ResponseLog<'a> {
             qtype,
             peer,
             start,
-            enabled,
             // No response exists yet; never infer an RCODE from a dropped future.
             rcode: None,
             answered: false,
@@ -120,7 +118,7 @@ impl<'a> ResponseLog<'a> {
     }
 
     pub fn answered(&mut self, bytes: &[u8]) {
-        if !self.enabled {
+        if !self.info.enabled {
             return;
         }
         self.rcode = crate::proto_utils::parse_response_quick(bytes)
@@ -137,7 +135,7 @@ impl<'a> ResponseLog<'a> {
 
 impl Drop for ResponseLog<'_> {
     fn drop(&mut self) {
-        if !self.enabled {
+        if !self.info.enabled {
             return;
         }
         let rcode = self
@@ -158,5 +156,60 @@ impl Drop for ResponseLog<'_> {
             status = if self.answered { "completed" } else { "cancelled" },
             "client request finished"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::CacheEntry;
+    use crate::proto_utils::QueryFlags;
+    use bytes::Bytes;
+
+    fn entry(upstream: Option<Arc<str>>) -> CacheEntry {
+        CacheEntry::from_response(
+            Bytes::from_static(&[0u8; 12]),
+            ResponseCode::NoError,
+            upstream,
+            "example.com",
+            Arc::from("main"),
+            u16::from(RecordType::A),
+            u16::from(hickory_proto::rr::DNSClass::IN),
+            QueryFlags::RECURSIVE,
+            300,
+        )
+    }
+
+    /// 日志不写时，缓存命中的应答既不改上游的引用计数，也不记来源：没有谁会读它
+    /// With the record not written, a cache hit neither touches the upstream's reference count
+    /// nor notes where it came from: nobody reads either
+    #[test]
+    fn a_record_not_written_leaves_the_upstream_alone() {
+        let upstream: Arc<str> = Arc::from("1.1.1.1:53");
+        let hit = entry(Some(Arc::clone(&upstream)));
+        let mut info = ResponseInfo::default();
+        let before = Arc::strong_count(&upstream);
+        info.served_from_cache(&hit);
+        assert_eq!(Arc::strong_count(&upstream), before);
+        assert!(!info.cache_hit);
+        assert!(info.upstream.is_none());
+    }
+
+    /// 日志要写时，缓存命中记下来源的那个上游
+    /// With the record written, a cache hit notes the upstream it came from
+    #[test]
+    fn a_written_record_notes_the_upstream() {
+        let upstream: Arc<str> = Arc::from("1.1.1.1:53");
+        let hit = entry(Some(Arc::clone(&upstream)));
+        let mut info = ResponseInfo {
+            enabled: true,
+            ..Default::default()
+        };
+        info.served_from_cache(&hit);
+        assert!(info.cache_hit);
+        match &info.upstream {
+            Some(Source::Upstream(name)) => assert_eq!(&**name, "1.1.1.1:53"),
+            _ => panic!("the record does not name the answering upstream"),
+        }
     }
 }

@@ -55,12 +55,13 @@ impl Engine {
         self.on_the_spot_at(packet, peer, reply, Instant::now())
     }
 
-    /// 同 [`Self::on_the_spot`]，请求的时刻 `start` 已经知道：批量收的循环一个批次只读一次钟，批里每个报文都用它
-    /// (TTL 按整秒算，同一批里差那几微秒不影响结果)
-    /// As [`Self::on_the_spot`] with the request's moment `start` known already: the loop receiving in
-    /// batches reads the clock once a batch and every datagram in it uses that (TTLs count whole
-    /// seconds, and the few microseconds within a batch do not change the result)
-    pub fn on_the_spot_at(
+    /// 同 [`Self::on_the_spot`]，请求的时刻 `start` 已经知道：批量收的循环一个批次只读一次钟，批里每个报文都用它。
+    /// 批内先处理的更贴近真实到达时刻，后处理的把批内排队也算进耗时（面板的请求耗时和响应日志的 `latency_ms` 都含它）
+    /// As [`Self::on_the_spot`] with the request's moment `start` known already: the loop receiving
+    /// in batches reads the clock once a batch and every datagram in it uses that. The ones handled
+    /// earlier in the batch are closest to their arrival; the later ones carry the batch's queueing
+    /// in their latency too (the panel's request time and the response log's `latency_ms`)
+    pub(crate) fn on_the_spot_at(
         &self,
         packet: &[u8],
         peer: SocketAddr,

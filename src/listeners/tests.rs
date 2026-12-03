@@ -9,6 +9,7 @@ use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RecordType};
 use hickory_proto::serialize::binary::BinDecodable;
 use std::str::FromStr;
+use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -984,10 +985,10 @@ async fn the_receive_buffer_shrinks_only_while_overflowing_and_comes_back() {
     answering.checks_since_empty = BEHIND_AFTER_CHECKS;
     answering.looked_at = Instant::now() - Duration::from_secs(1);
     for id in 0..999 {
-        answering.answer(&query("a.test", id), peer, &mut reply);
+        answering.answer(&query("a.test", id), peer, &mut reply, Instant::now());
     }
     assert!(!answering.buffer_shrunk);
-    answering.answer(&query("a.test", 999), peer, &mut reply);
+    answering.answer(&query("a.test", 999), peer, &mut reply, Instant::now());
     assert!(answering.buffer_shrunk);
 }
 
@@ -1432,12 +1433,12 @@ async fn queries_handed_over_are_counted_only_while_taking_turns() {
         flow.waiting_to_run.count()
     };
 
-    answering.answer(&query("a.test", 1), peer, &mut reply);
+    answering.answer(&query("a.test", 1), peer, &mut reply, Instant::now());
     assert_eq!(engine.permit_manager.inflight(), 1, "handed over");
     assert_eq!(waiting(&answering), 0, "not taking turns");
 
     answering.taking_turns = true;
-    answering.answer(&query("b.test", 2), peer, &mut reply);
+    answering.answer(&query("b.test", 2), peer, &mut reply, Instant::now());
     assert_eq!(waiting(&answering), 1);
     asked_of(&upstream, 2).await;
     assert_eq!(waiting(&answering), 0, "started");
@@ -1740,20 +1741,25 @@ async fn taking_turns_goes_by_memory_alone() {
     let _held = manager.acquire_for(manager.slot_of(peer.ip()));
 
     answering.emptied_at = Instant::now() - Duration::from_secs(1);
-    answering.answer(&query("a.queue.test", 1), peer, &mut reply);
+    answering.answer(&query("a.queue.test", 1), peer, &mut reply, Instant::now());
     assert_eq!(engine.permit_manager.dropped_requests(), 1);
     assert!(answering.refused, "noted as its own refusal");
 
     answering.refused = false;
     answering.taking_turns = true;
-    answering.answer(&query("b.queue.test", 2), peer, &mut reply);
+    answering.answer(&query("b.queue.test", 2), peer, &mut reply, Instant::now());
     assert_eq!(engine.permit_manager.dropped_requests(), 1);
     assert_eq!(engine.permit_manager.inflight(), 2, "the one held and this");
     assert!(!answering.refused);
 
     // 快速解析读不了、从头解析的也记下 / One the quick parse cannot read, parsed from scratch, is noted too
     answering.taking_turns = false;
-    answering.answer(&query_parsed_from_scratch(3), peer, &mut reply);
+    answering.answer(
+        &query_parsed_from_scratch(3),
+        peer,
+        &mut reply,
+        Instant::now(),
+    );
     assert_eq!(engine.permit_manager.dropped_requests(), 2);
     assert!(answering.refused, "noted from the full path too");
 }
@@ -2363,7 +2369,7 @@ async fn queueing_past_the_target_refuses_queries() {
     let mut reply = BytesMut::new();
     let mut ask = |id: u16| {
         let query = query(&format!("q{id}.queue.test"), id);
-        answering.answer(&query, peer, &mut reply);
+        answering.answer(&query, peer, &mut reply, Instant::now());
     };
 
     // 这个测试和查询的任务在同一线程上，它不让出，任务就跑不了
