@@ -270,6 +270,12 @@ impl UdpClient {
         })
     }
 
+    /// 另建一个一样大的客户端，socket 建在调用它的运行时里 / Another client of the same size, its
+    /// sockets made in the runtime calling this
+    pub(crate) fn another(&self) -> anyhow::Result<Self> {
+        Self::new(self.pool_size)
+    }
+
     /// 建立一个地址族的完整 socket 池 / Build the whole socket pool of one family
     ///
     /// 先把所有 socket 建出来，全部成功之后才启动接收任务：中途失败时已经建好的

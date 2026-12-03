@@ -343,6 +343,36 @@ async fn spawn_udp_echo_upstream(bind: &str) -> Option<String> {
     Some(addr)
 }
 
+/// 池由几处平分时，引擎自己和每个 UDP worker 线程各一份，都是 `udp_pool_size` 的那么多分之一，至少一个 socket：合起来
+/// 不超过一池。各开一整池的话，句柄上限或者空端口只够一池的地方内核起不来
+/// With the pool shared out, the engine itself and each UDP worker thread get that fraction of
+/// `udp_pool_size`, a socket at least: together no more than one pool. Were each to open a
+/// whole pool, the kernel would not start where the descriptor limit or the free ports allow
+/// only one
+#[tokio::test]
+async fn a_shared_out_pool_opens_no_more_sockets_than_one_pool() {
+    let engine_shared_among = |sharers| {
+        let config = serde_json::from_value(serde_json::json!({
+            "settings": { "default_upstream": "127.0.0.1:9", "udp_pool_size": 8 },
+            "pipelines": [{ "id": "p", "rules": [] }]
+        }))
+        .expect("parse config");
+        let runtime =
+            crate::matcher::RuntimePipelineConfig::from_config(config).expect("runtime config");
+        crate::engine::Engine::builder(runtime)
+            .udp_pool_sharers(sharers)
+            .build()
+            .expect("engine")
+    };
+    for (sharers, each) in [(1, 8), (3, 2), (9, 1)] {
+        let engine = engine_shared_among(sharers);
+        let worker = engine.clone().with_own_udp_sockets().expect("own sockets");
+        assert_eq!(engine.udp_client.pool.len(), each, "{sharers} sharers");
+        assert_eq!(worker.udp_client.pool.len(), each, "{sharers} sharers");
+        assert!(!Arc::ptr_eq(&engine.udp_client, &worker.udp_client));
+    }
+}
+
 /// v6 池此前无条件预建：默认 udp_pool_size=64 时，哪怕一个 IPv6 上游都没有
 /// 也要多占 64 个 socket 和 64 个任务。
 /// The v6 pool used to be built unconditionally: with the default
