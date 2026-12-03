@@ -606,10 +606,9 @@ fn hash_pipeline_semantics(pipeline: &RuntimePipeline, hasher: &mut impl Hasher)
         // count through them
         index: _,
         last_precomputed: _,
-        // 只是运行时有没有存过决定的记号，不是配置语义，不算进缓存命名空间
-        // Only a runtime note of whether a decision was ever stored, no configuration
-        // semantics, so it does not count in the cache namespace
-        rule_cache_used: _,
+        // 由规则的动作和正则得出，算在 rules 里，不另外算 / Derives from the rules' actions and
+        // regexes, counted through `rules`
+        keeps_decisions: _,
         requester: _,
         rule_requester: _,
         matches_regex: _,

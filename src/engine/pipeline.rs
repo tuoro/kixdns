@@ -140,14 +140,6 @@ impl Engine {
         matched_rules: Option<&[Arc<str>]>,
         decided_by_rule: bool,
     ) {
-        // 存进来了：这条 pipeline 的规则缓存从此刻起有东西可查（见 `RuntimePipeline::rule_cache_used`）
-        // It is stored: this pipeline's rule cache has something to answer from now on (see
-        // `RuntimePipeline::rule_cache_used`)
-        if let Some(pipeline) = self.state.load().pipeline.pipeline(question.pipeline_id) {
-            pipeline
-                .rule_cache_used
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
         let expires_at = Instant::now() + RULE_CACHE_MAX_AGE;
         self.rule_cache.insert(
             question.key,
@@ -172,7 +164,6 @@ impl Engine {
             ..
         } = *request;
         // 1. Check Rule Cache
-        let question = Self::rule_question(state, pipeline, facts);
         // Resuming after a continue, this evaluation does not give the pipeline's decision
         // for the name, so it neither reads nor writes the rule cache. A background refresh
         // evaluates the whole pipeline: it does not read the cache but still writes its
@@ -180,20 +171,18 @@ impl Engine {
         // continue 以后接着求值时，得出的不是这个 pipeline 对这个名字的决策，所以既不读也不写规则缓存。后台刷新求值的
         // 是整条 pipeline：不读缓存，但照常写入决策。
         let whole_pipeline = resume_at == 0;
-        // 规则缓存里还从没存过这个 pipeline 的决定时（见 `worth_keeping`），查一次必然落空：纯转发的 pipeline 永远存不进。
-        // 有观察者时照旧查一次，让想看这次落空的事件照常报
-        // With no decision of this pipeline ever stored in the rule cache (see `worth_keeping`), a
-        // lookup must miss: a pipeline that only forwards never stores one. With an observer the
-        // lookup is made as before, so the event of that miss is reported as it was
-        let allow_rule_cache_lookup = !background_refresh
-            && whole_pipeline
-            && (pipeline
-                .rule_cache_used
-                .load(std::sync::atomic::Ordering::Relaxed)
-                || request.observed.is_some());
+        // 规则缓存只给会存决定的 pipeline 用（见 `RuntimePipeline::keeps_decisions`）：纯转发的 pipeline 存不进，
+        // 规则缓存的问题连算都不必算
+        // The rule cache serves only a pipeline that may store decisions (see
+        // `RuntimePipeline::keeps_decisions`): one that only forwards never stores, so its rule
+        // question need not even be built
+        let question = (whole_pipeline && pipeline.keeps_decisions)
+            .then(|| Self::rule_question(state, pipeline, facts));
+        let allow_rule_cache_lookup = !background_refresh && whole_pipeline;
 
         if allow_rule_cache_lookup
-            && let Some(record) = self.cached_decision(&question, Instant::now())
+            && let Some(question) = &question
+            && let Some(record) = self.cached_decision(question, Instant::now())
         {
             if let Some((observer, ctx)) = request.observed {
                 report_rule_cache_hit(observer, ctx, &pipeline.id, &record, false);
@@ -261,9 +250,9 @@ impl Engine {
         // on a hit, and the log action would no longer record those queries
         let worth_keeping =
             !logged && (pipeline.matches_regex || !matches!(decision, Decision::Forward { .. }));
-        if whole_pipeline && worth_keeping {
+        if worth_keeping && let Some(question) = &question {
             self.insert_rule_cache(
-                &question,
+                question,
                 decision.clone(),
                 request.observed.map(|_| &matched_rules[..]),
                 decided_by_rule,

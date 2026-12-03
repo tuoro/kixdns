@@ -261,14 +261,17 @@ pub struct RuntimePipeline {
     /// beyond it goes to the full path anyway, and evaluating them on the fast path (a regex,
     /// GeoIP) would be work done twice
     pub last_precomputed: Option<usize>,
-    /// 规则缓存里是不是已经存过、或者从配置看能存这个 pipeline 的决定（见 `Engine::apply_rules` 里的 `worth_keeping`）。
-    /// 从配置看不能存时（全是转发的 pipeline），快速路径和完整路径都不去查：查一次必然落空。能存时从第一个请求起照常查，
-    /// 第一次真的存入以后置上
-    /// Whether the rule cache has been given, or by the configuration can be given, a decision of
-    /// this pipeline (see `worth_keeping` in `Engine::apply_rules`). When the configuration cannot
-    /// give one (a pipeline that only forwards), neither path looks, every lookup being a miss;
-    /// when it can, both look from the first request on, and the note is set once one is stored
-    pub rule_cache_used: Arc<std::sync::atomic::AtomicBool>,
+    /// 这条 pipeline 的规则缓存里有没有可能存下决定（见 `Engine::apply_rules` 里的 `worth_keeping`）：请求阶段的动作里
+    /// 有跳转或任何静态应答（[`Action::static_answer`]，含 deny、static_response，以及 `[replace_txt_response,
+    /// static_response]` 这种前面的动作不决定的写法），或者有正则条件（有正则时转发决定也存）。纯转发的 pipeline 存不进，
+    /// 规则缓存的问题都不必算
+    /// Whether the rule cache can hold a decision of this pipeline (see `worth_keeping` in
+    /// `Engine::apply_rules`): some request-phase action is a jump or carries a static answer
+    /// ([`Action::static_answer`]: deny, static_response, and forms like
+    /// `[replace_txt_response, static_response]` whose earlier action decides nothing), or some
+    /// condition is a regex (with one, forward decisions are kept too). A pipeline that only
+    /// forwards stores nothing, and its rule question need not be built at all
+    pub keeps_decisions: bool,
     /// How the answer can depend on the requester: through this pipeline's rules,
     /// the rules along the response-jump paths its answer checks start, and the
     /// pipelines its rules jump to after an answer check may have continued.
@@ -624,18 +627,22 @@ impl RuntimePipelineConfig {
                 .iter()
                 .flat_map(|rule| rule.matchers.iter())
                 .any(|m| matches!(m.matcher, RuntimeMatcher::DomainRegex { .. }));
-            let last_precomputed = rules.iter().rposition(|rule| rule.precomputed().is_some());
-            // 有能当场决定的规则（静态应答、跳转）或者有正则时，规则缓存从第一个请求起就可能命中；都没有的 pipeline
-            // （全是转发）从第一个请求起就不用查，见 `rule_cache_used`
-            // With a rule that decides on the spot (a static answer, a jump), or with a regex, the
-            // rule cache may answer from the first request on; a pipeline without either (every rule
-            // forwards) has nothing to look up from the start, see `rule_cache_used`
-            let rule_cache_used = matches_regex || last_precomputed.is_some();
+            // 请求阶段的动作里能作出非转发决定的（跳转、静态应答、deny），或者有正则条件：规则缓存才可能存下东西。
+            // 回答阶段的动作不进规则缓存，不算（见 `RuleEvaluation` 只求值 `rule.actions`）
+            // A request-phase action that decides something other than forwarding (a jump, a static
+            // answer, deny), or a regex condition: only then may the rule cache store anything.
+            // Response-phase actions never go in, so they do not count (see `RuleEvaluation`, which
+            // evaluates `rule.actions` alone)
+            let keeps_decisions = matches_regex
+                || rules.iter().flat_map(|rule| &rule.actions).any(|action| {
+                    matches!(action, Action::JumpToPipeline { .. })
+                        || action.static_answer().is_some()
+                });
             pipelines.push(RuntimePipeline {
                 id,
                 index: advanced_rule::RuleIndex::of(&rules),
-                last_precomputed,
-                rule_cache_used: Arc::new(std::sync::atomic::AtomicBool::new(rule_cache_used)),
+                last_precomputed: rules.iter().rposition(|rule| rule.precomputed().is_some()),
+                keeps_decisions,
                 rules,
                 // Filled in below, once every pipeline is known / 所有 pipeline 都建好后在下面填入
                 requester: RequesterScope::default(),
@@ -2627,5 +2634,94 @@ mod tests {
         assert!(!check("svc.test", "notsvc.test"));
         assert!(!check(".svc.test", "svc.test"));
         assert!(check(".svc.test", "a.svc.test"));
+    }
+}
+
+#[cfg(test)]
+mod keeps_decisions_tests {
+    use serde_json::{Value, json};
+
+    use super::{RuntimePipeline, RuntimePipelineConfig};
+
+    /// 规则是 `rules` 的 pipeline 编译后的样子（另有可跳去的 `other`）/ The compiled pipeline whose rules
+    /// are `rules` (plus an `other` to jump to)
+    fn pipeline_with(rules: Value) -> RuntimePipeline {
+        let raw = json!({
+            "settings": { "default_upstream": "127.0.0.1:9", "min_ttl": 0 },
+            "pipelines": [
+                { "id": "main", "rules": rules },
+                { "id": "other", "rules": [{
+                    "name": "fwd",
+                    "matchers": [{ "type": "any" }],
+                    "actions": [{ "type": "forward" }],
+                }] },
+            ]
+        });
+        let config: crate::config::PipelineConfig =
+            serde_json::from_value(raw).expect("parse config");
+        RuntimePipelineConfig::from_config(config)
+            .expect("build runtime config")
+            .pipelines
+            .remove(0)
+    }
+
+    fn rule(actions: Value) -> Value {
+        json!([{ "name": "r", "matchers": [{ "type": "any" }], "actions": actions }])
+    }
+
+    /// 只有转发、allow 的 pipeline 存不进决定：规则缓存不用查
+    /// A pipeline that only forwards or allows stores no decision, so nothing need look in the
+    /// rule cache
+    #[test]
+    fn only_forwarding_pipelines_keep_nothing() {
+        for actions in [json!([{ "type": "forward" }]), json!([{ "type": "allow" }])] {
+            let pipeline = pipeline_with(rule(actions.clone()));
+            assert!(!pipeline.keeps_decisions, "{actions} keeps nothing");
+        }
+    }
+
+    /// 请求阶段的动作里能当场给答案、拒绝或跳转的，规则缓存可能存下决定
+    /// With a request-phase action that answers on the spot, denies or jumps, the rule cache may
+    /// hold a decision
+    #[test]
+    fn an_action_that_decides_locally_keeps_decisions() {
+        for actions in [
+            json!([{ "type": "static_response", "rcode": "NXDOMAIN" }]),
+            json!([{ "type": "deny" }]),
+            json!([{ "type": "jump_to_pipeline", "pipeline": "other" }]),
+            json!([
+                { "type": "replace_txt_response", "text": ["x"] },
+                { "type": "static_response", "rcode": "NXDOMAIN" },
+            ]),
+        ] {
+            let pipeline = pipeline_with(rule(actions.clone()));
+            assert!(pipeline.keeps_decisions, "{actions} keeps decisions");
+        }
+    }
+
+    /// 有正则条件时转发决定也存，规则缓存可能存下决定
+    /// With a regex condition forward decisions are kept too, so the rule cache may hold one
+    #[test]
+    fn a_regex_condition_keeps_decisions() {
+        let pipeline = pipeline_with(json!([{
+            "name": "r",
+            "matchers": [{ "type": "domain_regex", "value": "^regex\\.test$" }],
+            "actions": [{ "type": "forward" }],
+        }]));
+        assert!(pipeline.keeps_decisions);
+    }
+
+    /// 回答阶段的动作不进规则缓存，只有它时这条 pipeline 仍不查规则缓存
+    /// Response-phase actions never go in the rule cache; with only one, the pipeline still does
+    /// not look
+    #[test]
+    fn a_response_phase_answer_alone_keeps_nothing() {
+        let pipeline = pipeline_with(json!([{
+            "name": "r",
+            "matchers": [{ "type": "any" }],
+            "actions": [{ "type": "forward" }],
+            "response_actions_on_match": [{ "type": "static_response", "rcode": "NXDOMAIN" }],
+        }]));
+        assert!(!pipeline.keeps_decisions);
     }
 }
