@@ -397,9 +397,19 @@ impl GeoIpManager {
     /// `matcher::normalize_geoip_country_codes`), and those of data files as they are read
     #[inline]
     pub fn matches_any_tag(&self, ip: IpAddr, tags: &[Arc<str>]) -> bool {
-        // 用到国家代码时才查 MMDB，只查一次 / The MMDB is asked once, and only when a country code needs it
-        let mut mmdb_country: Option<Option<&str>> = None;
+        self.matches_any_tag_asking_once(ip, tags, &mut None)
+    }
 
+    /// 同 [`Self::matches_any_tag`]，`ip` 的国家代码查过就在 `mmdb_country` 里：同一个地址判断几组标签时只查一次
+    /// As [`Self::matches_any_tag`], the country code of `ip` kept in `mmdb_country` once asked: judging one
+    /// address by several sets of tags asks the MMDB once
+    #[inline]
+    pub(crate) fn matches_any_tag_asking_once<'a>(
+        &'a self,
+        ip: IpAddr,
+        tags: &[Arc<str>],
+        mmdb_country: &mut Option<Option<&'a str>>,
+    ) -> bool {
         for tag in tags {
             let tag = tag.as_ref();
             if let Some(mmdb) = &self.mmdb
@@ -1707,5 +1717,56 @@ mod tests {
             assert_eq!(record_country(&found), want, "{ip}");
             assert_eq!(mmdb.country(ip), want, "{ip}");
         }
+    }
+
+    /// 传进来已有国别时按它判断，不再查库；没有时查一次、把查到的留在那里，同一个地址判断下一组标签时接着用；
+    /// 标签都不是国家代码时不查，也不留结论
+    /// A country handed in is what it judges by, the database not asked again; without one it asks,
+    /// leaving what it found there for the next set of tags about the same address; with no country
+    /// code among the tags it asks nothing and leaves none
+    #[test]
+    fn the_country_is_asked_once_for_several_sets_of_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.dat");
+        std::fs::write(&source, build_dat("CN", Some(([192, 0, 2, 0], 24)), None)).unwrap();
+        let mmdb = dir.path().join("country.mmdb");
+        crate::matcher::geoip_converter::convert_dat_to_mmdb(&source, &mmdb, None).unwrap();
+        let mut mgr = GeoIpManager::default();
+        mgr.use_mmdb(&mmdb, &GeoIpManager::default()).unwrap();
+        let named = dir.path().join("named.dat");
+        std::fs::write(
+            &named,
+            build_dat("CLOUDFLARE", Some(([203, 0, 113, 0], 24)), None),
+        )
+        .unwrap();
+        mgr.load_from_dat_file(&named).unwrap();
+
+        let ip: IpAddr = "192.0.2.7".parse().unwrap();
+        let cn = [Arc::from("CN")];
+        let us = [Arc::from("US")];
+
+        // 库里是 CN，传进来的结论说没有：按传进来的判 / The database says CN, the country handed in
+        // says none: it goes by the one handed in
+        let mut asked = Some(None);
+        assert!(!mgr.matches_any_tag_asking_once(ip, &cn, &mut asked));
+        assert_eq!(asked, Some(None), "the country handed in is left as it was");
+
+        // 没有结论时查一次，第二组接着用这一份 / Without one it asks once, the second set going by
+        // what the first found
+        let mut asked = None;
+        assert!(mgr.matches_any_tag_asking_once(ip, &cn, &mut asked));
+        assert_eq!(asked, Some(Some("CN")));
+        assert!(!mgr.matches_any_tag_asking_once(ip, &us, &mut asked));
+
+        // 标签都不是国家代码：不查库，也不留结论 / No tag is a country code: the database is not
+        // asked, and nothing is left behind
+        let named = [Arc::from("CLOUDFLARE")];
+        let mut asked = None;
+        assert!(mgr.matches_any_tag_asking_once(
+            "203.0.113.7".parse().unwrap(),
+            &named,
+            &mut asked
+        ));
+        assert_eq!(asked, None);
     }
 }
