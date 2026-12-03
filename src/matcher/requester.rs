@@ -65,13 +65,16 @@ impl RequesterTest {
         &self,
         requester: Requester,
         geoip: &geoip::GeoIpManager,
+        country: geoip::ClientCountry<'_>,
         hasher: &mut H,
     ) {
         match self {
             Self::InNet(net) => net.contains(&requester.address).hash(hasher),
             Self::Mac(mac) => (requester.mac == Some(*mac)).hash(hasher),
             Self::Private => geoip::is_private_ip(requester.address).hash(hasher),
-            Self::Country(codes) => geoip.matches_any_tag(requester.address, codes).hash(hasher),
+            Self::Country(codes) => geoip
+                .matches_any_tag_with(requester.address, codes, country)
+                .hash(hasher),
             Self::Edns => requester.edns.hash(hasher),
             Self::Subnet {
                 prefix_v4,
@@ -128,7 +131,12 @@ impl RequesterScope {
     /// without tests.
     /// 键里属于请求方的部分：每项依据对 `requester` 的判定，GeoIP 国家按 `geoip` 判断，也就是这个请求自己那一份数据
     /// （见 [`GeoManagers`]）。没有依据时为空。
-    pub fn key(&self, requester: Requester, geoip: &geoip::GeoIpManager) -> RequesterKey {
+    pub fn key(
+        &self,
+        requester: Requester,
+        geoip: &geoip::GeoIpManager,
+        country: geoip::ClientCountry<'_>,
+    ) -> RequesterKey {
         let judge = |subnets: bool| {
             let mut tests = self
                 .tests
@@ -138,7 +146,7 @@ impl RequesterScope {
             tests.peek()?;
             let mut hasher = rustc_hash::FxHasher::default();
             for test in tests {
-                test.hash_outcome(requester, geoip, &mut hasher);
+                test.hash_outcome(requester, geoip, country, &mut hasher);
             }
             Some(hasher.finish())
         };

@@ -106,7 +106,9 @@ impl Engine {
             facts.qname,
             facts.qtype,
             facts.qclass,
-            pipeline.rule_requester.key(requester, &state.geo.geoip),
+            pipeline
+                .rule_requester
+                .key(requester, &state.geo.geoip, facts.client_country),
         )
     }
 

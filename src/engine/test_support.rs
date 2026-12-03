@@ -871,6 +871,7 @@ impl Asked {
                 edns: false,
                 ecs: None,
             },
+            client_country: crate::matcher::geoip::ClientCountry::Unknown,
             start: std::time::Instant::now(),
             refresh: None,
             observed: None,

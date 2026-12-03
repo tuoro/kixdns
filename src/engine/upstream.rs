@@ -1499,6 +1499,7 @@ mod tests {
             pipeline_id_index: FxHashMap::default(),
             warnings: Vec::new(),
             reads_client_mac: false,
+            reads_client_country: false,
         };
         Engine::new(runtime, "test".to_string()).expect("initialize test engine")
     }
@@ -1525,6 +1526,7 @@ mod tests {
                 pipeline_id_index: FxHashMap::default(),
                 warnings: Vec::new(),
                 reads_client_mac: false,
+                reads_client_country: false,
             },
             "test".to_string(),
         )
@@ -1964,6 +1966,7 @@ mod tests {
                     pipeline_id_index: FxHashMap::default(),
                     warnings: Vec::new(),
                     reads_client_mac: false,
+                    reads_client_country: false,
                 },
                 "test".to_string(),
             )
