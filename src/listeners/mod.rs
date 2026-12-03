@@ -35,6 +35,92 @@ struct BoundUdp {
     family: &'static str,
     sockets: Vec<std::net::UdpSocket>,
     workers: usize,
+    spread: Option<Arc<Spread>>,
+}
+
+/// 一个端口上的几个 worker 里现在有几个在收查询：从一个起，在收的忙不过来就多一个，闲得少一个也装得下就少一个（见
+/// `UdpAnswering::use_fewer_workers_if_idle`）。没压满时查询集中在少数 worker 上，一次醒来处理得多、被叫醒得少，每个
+/// 查询的 CPU 和只有一个核时一样，别的 worker 的线程一直睡着；压满时所有 worker 都在收，查询一个一个随机分，一个来源
+/// 端口的也一样分得开。量出来的代价有两处：一拨查询同一刻到时一个 worker 挨个处理，排在后面的比分给几个 worker 多等前面
+/// 那些的处理时间（查询错开着到时不比分开慢）；全部在收、来源又多又固定时（回环压测）比内核按来源分少答百分之二上下，
+/// 换来来源少或只有一个时也分得匀。只在 Linux 上有（见 `socket_utils::spread_over_first`），别处和装不上时内核按来源
+/// 分给所有 worker
+/// How many of the workers on one port are taking queries now: one to begin with, one more
+/// when those taking them cannot keep up, one fewer when they are idle enough to do without it
+/// (see `UdpAnswering::use_fewer_workers_if_idle`). Below saturation the queries stay with few
+/// workers, each waking handling more and coming less often, so a query costs the CPU it does
+/// on a single core, the other workers' threads staying asleep; saturated, every worker takes
+/// them, spread one by one at random, a single source port's queries as well as any. Two costs
+/// were measured: queries arriving at the same instant are handled by one worker one after
+/// another, the later ones waiting for the earlier where several workers would have shared
+/// them (arriving apart they are no slower than spread out); and with every worker taking
+/// queries from many fixed sources (a loopback benchmark) about 2% fewer are answered than
+/// with the kernel spreading by source, the price of an even spread with few sources or one.
+/// On Linux alone (see `socket_utils::spread_over_first`): elsewhere, and where it cannot be
+/// attached, the kernel spreads over all workers by source
+struct Spread {
+    /// 这一组 socket 里的一个，复制出来的：分法设在它上面 / One of the group's sockets, duplicated: the
+    /// spreading is set on it
+    socket: std::net::UdpSocket,
+    workers: usize,
+    /// 在收的个数，和它是哪一刻改的 / How many are taking queries, and when that last changed
+    taking: parking_lot::Mutex<(usize, Instant)>,
+}
+
+/// 少一个 worker 以后，剩下的每个最多忙到这个比例才少。查询集中了每个只会更省，实际比这更闲：离忙不过来远，不来回变
+/// One worker fewer only if those left would be at most this busy. Queries kept together cost
+/// less each, so they end up idler than this: far from failing to keep up, so it does not flap
+const BUSY_AFTER_ONE_FEWER: f32 = 0.5;
+
+/// 一个 worker 有多忙，量这么久才算数 / How busy a worker is counts once measured for this long
+const MEASURED_BEFORE_FEWER: Duration = Duration::from_secs(1);
+
+impl Spread {
+    /// 一个 socket 用不着，设不上就是 None / None for a single socket, and where it cannot be set
+    fn over(sockets: &[std::net::UdpSocket]) -> Option<Arc<Self>> {
+        let [first, _, ..] = sockets else {
+            return None;
+        };
+        let socket = first.try_clone().ok()?;
+        crate::socket_utils::spread_over_first(&socket, 1)
+            .inspect_err(|error| debug!(%error, "UDP queries go to the workers by source"))
+            .ok()?;
+        Some(Arc::new(Self {
+            socket,
+            workers: sockets.len(),
+            taking: parking_lot::Mutex::new((1, Instant::now())),
+        }))
+    }
+
+    fn set(&self, taking: &mut (usize, Instant), workers: usize) {
+        if crate::socket_utils::spread_over_first(&self.socket, workers).is_ok() {
+            *taking = (workers, Instant::now());
+            debug!(workers, "UDP workers taking queries");
+        }
+    }
+
+    /// 在收的忙不过来：多一个 worker 收 / Those taking queries cannot keep up: one more worker takes them
+    fn more(&self) {
+        let mut taking = self.taking.lock();
+        if taking.0 < self.workers {
+            let workers = taking.0 + 1;
+            self.set(&mut taking, workers);
+        }
+    }
+
+    /// 一个在收的 worker 从 `since` 起忙了 `busy` 这么大的比例：个数从那以后没变过、少一个也装得下，就少一个。查询是随机
+    /// 分的，在收的各个一样忙，谁量都一样
+    /// A worker taking queries has been `busy` this much of the time since `since`: if the
+    /// count has not changed since then and one fewer would do, one fewer it is. The queries
+    /// being spread at random, those taking them are equally busy, whichever measures
+    fn fewer_if_idle(&self, since: Instant, busy: f32) {
+        let mut taking = self.taking.lock();
+        let (workers, changed) = *taking;
+        if since >= changed && busy * (workers as f32) < BUSY_AFTER_ONE_FEWER * (workers - 1) as f32
+        {
+            self.set(&mut taking, workers - 1);
+        }
+    }
 }
 
 /// 绑定好、还没开始答的监听口 / Listeners bound and not answering yet
@@ -140,12 +226,13 @@ impl BoundListeners {
             family,
             sockets,
             workers,
+            spread,
         } in self.udp
         {
             info!(bind_addr = %addr, workers, "Starting {family} UDP workers");
             if crate::socket_utils::SPREADS_DATAGRAMS {
                 for (worker_id, socket) in sockets.into_iter().enumerate() {
-                    spawn_udp_thread(worker_id, family, socket, engine, on_park)?;
+                    spawn_udp_thread(worker_id, family, socket, engine, spread.clone(), on_park)?;
                 }
             } else {
                 for socket in sockets {
@@ -153,7 +240,7 @@ impl BoundListeners {
                     for worker_id in 0..workers {
                         let (socket, engine) = (Arc::clone(&socket), engine.clone());
                         all_handles.push(tokio::spawn(async move {
-                            run_udp_worker(worker_id, socket, engine).await
+                            run_udp_worker(worker_id, socket, engine, None).await
                         }));
                     }
                 }
@@ -182,9 +269,9 @@ impl BoundListeners {
 /// 任务偷过去跑：几个 worker 都在收发时，任务、上游 socket 和回答就在核之间来回搬，两个核压满时未命中只有一个核的 1.3 倍。
 /// 各跑各的以后 worker 收到的查询从头到尾在一个线程上：等上游的查询起在这个运行时里，上游的 UDP socket 也是它自己的一份
 /// （见 `Engine::with_own_udp_sockets`），两个核压满时未命中到 1.5 倍，命中在来源分得匀时到 2 倍，没压满时每个查询的
-/// CPU 也少一成上下；一个核时不比原来慢。代价是同一个来源端口的查询只用得上一个核，等上游的那部分不再分给别的核：两个核、
-/// 只有一个来源端口压满时未命中少 17%，CPU 用一半。运行时和 socket 都在这个线程上建，建不起来时启动失败，和主运行时上
-/// 的一样；运行时也只在这个线程上丢：在跑着运行时的线程上丢另一个运行时会 panic
+/// CPU 也少一成上下；一个核时不比原来慢。代价是内核按来源分时（没有 [`Spread`] 的地方）同一个来源端口的查询只用得上一个
+/// 核，等上游的那部分不再分给别的核：两个核、只有一个来源端口压满时未命中少 17%，CPU 用一半。运行时和 socket 都在这个
+/// 线程上建，建不起来时启动失败，和主运行时上的一样；运行时也只在这个线程上丢：在跑着运行时的线程上丢另一个运行时会 panic
 /// Puts one UDP worker on a thread of its own, running a single-thread runtime of its own. A
 /// multi-thread runtime has one thread waiting for network events, the others being woken by
 /// it to steal tasks: with several workers receiving and sending, tasks, upstream sockets and
@@ -193,17 +280,19 @@ impl BoundListeners {
 /// upstream is spawned in this runtime, whose upstream UDP sockets are its own too (see
 /// `Engine::with_own_udp_sockets`), two saturated cores giving 1.5 times the misses and, with
 /// the sources spread evenly, twice the hits, a query below saturation taking about a tenth
-/// less CPU too; one core is no slower than before. The cost: queries from one source port use
-/// one core only, the part waiting on upstreams no longer going to the others: on two cores a
-/// single source port saturating them gets 17% fewer misses, for half the CPU. The runtime and
-/// the sockets are made on this thread, and failing to make them fails the start, as on the
-/// main runtime; the runtime is dropped on this thread alone too, as dropping one on a thread
+/// less CPU too; one core is no slower than before. The cost, where the kernel spreads by
+/// source (wherever there is no [`Spread`]): queries from one source port use one core only,
+/// the part waiting on upstreams no longer going to the others, so that on two cores a single
+/// source port saturating them gets 17% fewer misses, for half the CPU. The runtime and the
+/// sockets are made on this thread, and failing to make them fails the start, as on the main
+/// runtime; the runtime is dropped on this thread alone too, as dropping one on a thread
 /// running another panics
 fn spawn_udp_thread(
     worker_id: usize,
     family: &'static str,
     socket: std::net::UdpSocket,
     engine: &Engine,
+    spread: Option<Arc<Spread>>,
     on_park: fn(),
 ) -> anyhow::Result<()> {
     let engine = engine.clone();
@@ -225,7 +314,7 @@ fn spawn_udp_thread(
                     let _in_runtime = runtime.enter();
                     let socket = Arc::new(UdpSocket::from_std(socket)?);
                     let engine = engine.with_own_udp_sockets()?;
-                    tokio::spawn(run_udp_worker(worker_id, socket, engine))
+                    tokio::spawn(run_udp_worker(worker_id, socket, engine, spread))
                 };
                 anyhow::Ok((runtime, worker))
             };
@@ -316,14 +405,14 @@ fn bind_udp_workers(
     } else {
         1
     };
+    let sockets = (0..sockets)
+        .map(|_| bind_udp_socket(addr).with_context(|| format!("bind {family} UDP socket {addr}")))
+        .collect::<anyhow::Result<Vec<_>>>()?;
     Ok(BoundUdp {
         addr,
         family,
-        sockets: (0..sockets)
-            .map(|_| {
-                bind_udp_socket(addr).with_context(|| format!("bind {family} UDP socket {addr}"))
-            })
-            .collect::<anyhow::Result<_>>()?,
+        spread: Spread::over(&sockets),
+        sockets,
         workers: worker_count,
     })
 }
@@ -530,14 +619,20 @@ impl PendingReplies {
 }
 
 /// 高性能 UDP worker：直接在接收循环中处理请求，避免 spawn 开销 / High-performance UDP worker: process requests directly in receive loop, avoiding spawn overhead
-async fn run_udp_worker(worker_id: usize, socket: Arc<UdpSocket>, engine: Engine) -> ! {
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))] // 只有 Linux 上有 `spread` / Only Linux has a `spread`
+async fn run_udp_worker(
+    worker_id: usize,
+    socket: Arc<UdpSocket>,
+    engine: Engine,
+    spread: Option<Arc<Spread>>,
+) -> ! {
     // 共享不复制：要等上游的查询各自起一个任务，每个只加一次引用计数，不复制整个 Engine（二十多个 Arc）
     // Shared, not copied: each query that waits on an upstream gets its own task, which takes one
     // reference count instead of a copy of the whole Engine (twenty-odd Arcs)
     let engine = Arc::new(engine.with_client_transport(ClientTransport::Udp));
     info!(worker_id, "UDP worker started");
     #[cfg(target_os = "linux")]
-    receive_in_batches(&socket, &engine).await;
+    receive_in_batches(&socket, &engine, spread.as_deref()).await;
     #[cfg(not(target_os = "linux"))]
     receive_one_by_one(&socket, &engine).await;
 }
@@ -570,6 +665,13 @@ struct UdpAnswering<'a> {
     /// `socket_utils::udp_receive_drops`) they are None anyway; a test may turn this off to take
     /// those systems' way on Linux
     reads_drops: bool,
+    /// 这个 worker 所在的那一组现在有几个在收查询，由它们自己调；内核按来源分时没有
+    /// How many of this worker's group are taking queries now, which they adjust themselves;
+    /// None where the kernel spreads by source
+    spread: Option<&'a Spread>,
+    /// 从哪一刻起在量这个线程有多忙，那时它用了多少 CPU 时间 / Since when this thread's load is being
+    /// measured, and the CPU time it had used by then
+    measuring_since: (Instant, Duration),
     /// 上次读丢包数的时刻，到下一次之间处理了多少查询是定数，这就量出了处理速度
     /// When the drops were last read; a set number of queries is handled until the next read, which gives the speed
     looked_at: Instant,
@@ -715,6 +817,8 @@ impl<'a> UdpAnswering<'a> {
             buffer_shrunk: false,
             drops_seen: None,
             reads_drops: true,
+            spread: None,
+            measuring_since: (Instant::now(), Duration::ZERO),
             looked_at: Instant::now(),
             behind_at: Instant::now() - CAUGHT_UP_AFTER,
             behind_since: Instant::now(),
@@ -726,6 +830,27 @@ impl<'a> UdpAnswering<'a> {
         }
     }
 
+    /// 每 [`MEASURED_BEFORE_FEWER`] 量一次这个线程有多忙（用掉的 CPU 时间），闲得少一个 worker 也装得下就少一个（见
+    /// [`Spread::fewer_if_idle`]）。每一百个查询才看一眼时钟；不在收的 worker 没有查询，也就不量
+    /// Measures every [`MEASURED_BEFORE_FEWER`] how busy this thread is (by the CPU time it
+    /// used), and has one worker fewer take queries if they are idle enough to do without it
+    /// (see [`Spread::fewer_if_idle`]). The clock is looked at once in a hundred queries; a
+    /// worker taking none has no queries, so it measures nothing
+    fn use_fewer_workers_if_idle(&mut self) {
+        let Some(spread) = self.spread else {
+            return;
+        };
+        let now = Instant::now();
+        let measured = now.duration_since(self.measuring_since.0);
+        if measured < MEASURED_BEFORE_FEWER {
+            return;
+        }
+        let used = crate::socket_utils::thread_cpu_time();
+        let (since, used_then) = std::mem::replace(&mut self.measuring_since, (now, used));
+        let busy = used.saturating_sub(used_then).div_duration_f32(measured);
+        spread.fewer_if_idle(since, busy);
+    }
+
     /// 量处理速度，记下在不在丢包、过没过载。没开流控时一丢包就把接收缓冲收小，压住排队延迟；只看积压
     /// 不够，贴着处理能力时大缓冲一个包都不丢，收小才是白丢
     /// Measures the handling speed and notes whether it is dropping and overloaded. Without flow
@@ -735,7 +860,16 @@ impl<'a> UdpAnswering<'a> {
     fn shrink_buffer_if_overflowing(&mut self) {
         self.checks_since_empty += 1;
         if !self.checks_since_empty.is_multiple_of(BEHIND_AFTER_CHECKS) {
+            self.use_fewer_workers_if_idle();
             return;
+        }
+        // 连着这么多个查询 socket 都没收空：这个 worker 忙不过来，多一个来收。比流控早得多，接收缓冲是平时那么大时也比
+        // 丢包早
+        // The socket has not run empty in this many queries: this worker cannot keep up, so one
+        // more takes queries. Far sooner than flow control, and with the receive buffer at its
+        // usual size sooner than any drop
+        if let Some(spread) = self.spread {
+            spread.more();
         }
         let now = Instant::now();
         let took = now.duration_since(std::mem::replace(&mut self.looked_at, now));
@@ -949,7 +1083,11 @@ const RECEIVED_BEFORE_YIELD: usize = 32;
 /// this saves each datagram its own trip into the kernel; when idle a batch holds one, the same as single
 /// receives and sends. With nothing to read the worker yields to tokio and does not spin.
 #[cfg(target_os = "linux")]
-async fn receive_in_batches(socket: &Arc<UdpSocket>, engine: &Arc<Engine>) -> ! {
+async fn receive_in_batches(
+    socket: &Arc<UdpSocket>,
+    engine: &Arc<Engine>,
+    spread: Option<&Spread>,
+) -> ! {
     use udp_batch::{Received, Replies};
 
     let mut replies = Replies::default();
@@ -958,6 +1096,7 @@ async fn receive_in_batches(socket: &Arc<UdpSocket>, engine: &Arc<Engine>) -> ! 
         .idle
         .store(false, std::sync::atomic::Ordering::SeqCst);
     let mut answering = UdpAnswering::new(socket, engine, &pending);
+    answering.spread = spread;
     let mut received = Received::default();
     if answering.local_addresses {
         received = received.with_local_addresses();

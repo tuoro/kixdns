@@ -70,7 +70,7 @@ async fn listeners_report_the_transport_the_query_arrived_over() {
 
     let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let server_addr = server.local_addr().unwrap();
-    let worker = tokio::spawn(run_udp_worker(0, Arc::clone(&server), engine.clone()));
+    let worker = tokio::spawn(run_udp_worker(0, Arc::clone(&server), engine.clone(), None));
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     client.send_to(&dns_query(), server_addr).await.unwrap();
     let mut response = [0u8; 512];
@@ -103,7 +103,7 @@ fn dns_query() -> Vec<u8> {
 async fn every_queued_query_gets_its_own_answer() {
     #[cfg(target_os = "linux")]
     every_queued_query_is_answered_by(|server, engine| {
-        tokio::spawn(async move { receive_in_batches(&server, &Arc::new(engine)).await })
+        tokio::spawn(async move { receive_in_batches(&server, &Arc::new(engine), None).await })
     })
     .await;
     every_queued_query_is_answered_by(|server, engine| {
@@ -121,7 +121,7 @@ async fn every_queued_query_gets_its_own_answer() {
 async fn receive_loop_yields_while_datagrams_are_queued() {
     #[cfg(target_os = "linux")]
     yields_while_datagrams_are_queued(|server, engine| {
-        tokio::spawn(async move { receive_in_batches(&server, &Arc::new(engine)).await })
+        tokio::spawn(async move { receive_in_batches(&server, &Arc::new(engine), None).await })
     })
     .await;
     yields_while_datagrams_are_queued(|server, engine| {
@@ -266,7 +266,12 @@ async fn every_queued_query_is_answered_by(
 async fn udp_static_fast_path_rejects_non_query_and_malformed_additional_records() {
     let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let server_addr = server.local_addr().unwrap();
-    let worker = tokio::spawn(run_udp_worker(0, Arc::clone(&server), static_engine()));
+    let worker = tokio::spawn(run_udp_worker(
+        0,
+        Arc::clone(&server),
+        static_engine(),
+        None,
+    ));
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
     let mut qr_response = dns_query();
@@ -337,7 +342,7 @@ async fn udp_static_fast_path_rejects_non_query_and_malformed_additional_records
 async fn a_query_that_cannot_be_read_gets_formerr() {
     #[cfg(target_os = "linux")]
     formerr_on_udp(|server, engine| {
-        tokio::spawn(async move { receive_in_batches(&server, &Arc::new(engine)).await })
+        tokio::spawn(async move { receive_in_batches(&server, &Arc::new(engine), None).await })
     })
     .await;
     formerr_on_udp(|server, engine| {
@@ -685,7 +690,7 @@ async fn refused_and_answered(client: &UdpSocket, count: u16) -> (u16, u16) {
 async fn queries_waiting_on_a_slow_upstream_are_not_refused() {
     #[cfg(target_os = "linux")]
     not_refused_while_waiting_on_an_upstream(|server, engine| {
-        tokio::spawn(async move { receive_in_batches(&server, &Arc::new(engine)).await })
+        tokio::spawn(async move { receive_in_batches(&server, &Arc::new(engine), None).await })
     })
     .await;
     not_refused_while_waiting_on_an_upstream(|server, engine| {
@@ -719,7 +724,7 @@ async fn a_reply_leaves_from_the_address_the_query_came_to() {
         {
             let engine = Arc::clone(&engine);
             replies_come_from_the_address_asked(how, "batches", move |server| {
-                tokio::spawn(async move { receive_in_batches(&server, &engine).await })
+                tokio::spawn(async move { receive_in_batches(&server, &engine, None).await })
             })
             .await;
         }
@@ -2166,7 +2171,7 @@ async fn a_device_asking_rarely_is_answered_while_another_floods() {
     let target = server.local_addr().unwrap();
     let worker = {
         let (server, engine) = (Arc::clone(&server), Arc::clone(&engine));
-        tokio::spawn(async move { receive_in_batches(&server, &engine).await })
+        tokio::spawn(async move { receive_in_batches(&server, &engine, None).await })
     };
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mode = Arc::new(std::sync::atomic::AtomicU8::new(FLOOD_FREELY));
@@ -2258,7 +2263,7 @@ async fn a_device_asking_rarely_is_answered_while_another_floods() {
 async fn a_quiet_spell_does_not_count_as_busy() {
     #[cfg(target_os = "linux")]
     not_refused_after_a_quiet_spell(|server, engine| {
-        tokio::spawn(async move { receive_in_batches(&server, &Arc::new(engine)).await })
+        tokio::spawn(async move { receive_in_batches(&server, &Arc::new(engine), None).await })
     })
     .await;
     not_refused_after_a_quiet_spell(|server, engine| {
@@ -2298,7 +2303,7 @@ async fn not_refused_after_a_quiet_spell(
 async fn a_busy_kernel_queueing_long_refuses_in_both_loops() {
     #[cfg(target_os = "linux")]
     refused_when_busy(|server, engine| {
-        tokio::spawn(async move { receive_in_batches(&server, &Arc::new(engine)).await })
+        tokio::spawn(async move { receive_in_batches(&server, &Arc::new(engine), None).await })
     })
     .await;
     refused_when_busy(|server, engine| {
@@ -2608,7 +2613,7 @@ async fn tight_memory_refuses_only_the_device_holding_the_queries() {
 
     let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let server_addr = server.local_addr().unwrap();
-    let worker = tokio::spawn(run_udp_worker(0, Arc::clone(&server), engine.clone()));
+    let worker = tokio::spawn(run_udp_worker(0, Arc::clone(&server), engine.clone(), None));
     let mut buf = [0u8; 512];
     let light_client = UdpSocket::bind(SocketAddr::new(light, 0)).await.unwrap();
     light_client
@@ -2749,7 +2754,7 @@ async fn udp_permit_exhaustion_returns_servfail_but_a_short_packet_is_silent() {
     // flight, so under overload it holds its share
     let manager = Arc::clone(&engine.permit_manager);
     let _held = manager.acquire_for(manager.slot_of(client.local_addr().unwrap().ip()));
-    let worker = tokio::spawn(run_udp_worker(0, Arc::clone(&server), engine));
+    let worker = tokio::spawn(run_udp_worker(0, Arc::clone(&server), engine, None));
 
     client.send_to(&dns_query(), server_addr).await.unwrap();
     let mut response_buf = [0u8; 512];
@@ -2844,7 +2849,7 @@ async fn udp_hanging_doh_returns_servfail() {
     let engine = doh_timeout_engine(&upstream);
     let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let server_addr = server.local_addr().unwrap();
-    let worker = tokio::spawn(run_udp_worker(0, Arc::clone(&server), engine));
+    let worker = tokio::spawn(run_udp_worker(0, Arc::clone(&server), engine, None));
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
     client.send_to(&dns_query(), server_addr).await.unwrap();
@@ -3571,7 +3576,7 @@ async fn forwarded_answers_reach_their_clients_on_several_threads() {
 async fn forwarded_answers_reach_their_clients() {
     #[cfg(target_os = "linux")]
     forwarded_answers_reach_their_clients_by(|server, engine| {
-        tokio::spawn(async move { receive_in_batches(&server, &Arc::new(engine)).await })
+        tokio::spawn(async move { receive_in_batches(&server, &Arc::new(engine), None).await })
     })
     .await;
     forwarded_answers_reach_their_clients_by(|server, engine| {
@@ -3733,7 +3738,7 @@ async fn a_lone_forwarded_answer_never_waits_in_the_queue() {
     let server_addr = server.local_addr().unwrap();
     let engine = Arc::new(engine_forwarding_to(upstream, serde_json::json!({})));
     #[cfg(target_os = "linux")]
-    let worker = tokio::spawn(async move { receive_in_batches(&server, &engine).await });
+    let worker = tokio::spawn(async move { receive_in_batches(&server, &engine, None).await });
     #[cfg(not(target_os = "linux"))]
     let worker = tokio::spawn(async move { receive_one_by_one(&server, &engine).await });
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -3891,7 +3896,7 @@ async fn a_cache_hit_carries_the_query_id_and_ages_its_ttls() {
     let engine = engine_forwarding_to(spawn_answering_udp_upstream().await, serde_json::json!({}));
     let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let server_addr = server.local_addr().unwrap();
-    let worker = tokio::spawn(run_udp_worker(0, Arc::clone(&server), engine.clone()));
+    let worker = tokio::spawn(run_udp_worker(0, Arc::clone(&server), engine.clone(), None));
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let (mut tcp, connection) = tcp_connection(engine).await;
 
@@ -3947,7 +3952,7 @@ async fn listeners_answer_servfail_when_the_request_timeout_runs_out() {
     );
     let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let server_addr = server.local_addr().unwrap();
-    let worker = tokio::spawn(run_udp_worker(0, Arc::clone(&server), engine.clone()));
+    let worker = tokio::spawn(run_udp_worker(0, Arc::clone(&server), engine.clone(), None));
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let (mut tcp_client, connection) = tcp_connection(engine).await;
 
@@ -4156,6 +4161,91 @@ async fn a_udp_worker_answers_on_its_own_thread_where_the_kernel_spreads_datagra
     assert_eq!(PARKED_ON_ITS_THREAD.load(Ordering::Relaxed), own_thread);
 }
 
+/// Linux 上一个端口的几个 worker 从一个收起：一个来源端口的查询也只进在收的那几个，分给它们每一个。在收的连着一千个
+/// 查询没收空就多一个，到全部为止；量够一秒、闲得少一个也装得下才少一个，量的这一秒里个数变过的不算
+/// On Linux the workers on one port begin with one taking queries: even a single source port's
+/// queries reach only those taking them, and each of those. One that goes a thousand queries
+/// without running empty has one more join, up to all of them; one fewer comes only once a
+/// second's measuring shows them idle enough to do without it, a second in which the count
+/// changed not counting
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn only_as_many_udp_workers_take_queries_as_the_load_needs() {
+    // 端口 0 的话每个 socket 各拿到一个端口，分不到一起 / On port 0 each socket would get a port of its own, and nothing would be spread
+    let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = free.local_addr().unwrap();
+    drop(free);
+    let bound = bind_udp_workers(addr, "IPv4", 3).unwrap();
+    let spread = bound.spread.as_deref().expect("spread by the listener");
+    let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let reaching = || {
+        for _ in 0..300 {
+            client.send_to(&[0u8; 16], addr).unwrap();
+        }
+        let mut got = [0; 3];
+        let give_up = Instant::now() + Duration::from_secs(5);
+        while got.iter().sum::<usize>() < 300 && Instant::now() < give_up {
+            for (socket, got) in bound.sockets.iter().zip(&mut got) {
+                while socket.recv_from(&mut [0u8; 16]).is_ok() {
+                    *got += 1;
+                }
+            }
+        }
+        got
+    };
+    let taking = || spread.taking.lock().0;
+    assert_eq!(reaching(), [300, 0, 0]);
+
+    let (socket, engine) = (
+        Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+        Arc::new(static_engine()),
+    );
+    let pending = Arc::new(PendingReplies::default());
+    let mut answering = UdpAnswering::new(&socket, &engine, &pending);
+    answering.spread = Some(spread);
+    let cannot_keep_up = |answering: &mut UdpAnswering<'_>| {
+        answering.checks_since_empty = BEHIND_AFTER_CHECKS - 1;
+        answering.shrink_buffer_if_overflowing();
+    };
+    cannot_keep_up(&mut answering);
+    let [first, second, third] = reaching();
+    assert!(
+        first > 0 && second > 0 && third == 0,
+        "{first} {second} {third}"
+    );
+    for _ in 0..2 {
+        cannot_keep_up(&mut answering);
+    }
+    assert_eq!(taking(), 3, "no more than there are");
+    assert!(reaching().iter().all(|&got| got > 0));
+
+    // 这个线程几乎没用 CPU：量够了一秒就少一个 / This thread has used next to no CPU: a second measured, and one fewer
+    let idle_for_a_second = |answering: &mut UdpAnswering<'_>| {
+        answering.measuring_since.0 = Instant::now() - MEASURED_BEFORE_FEWER;
+        answering.checks_since_empty = 0;
+        answering.shrink_buffer_if_overflowing();
+    };
+    idle_for_a_second(&mut answering);
+    assert_eq!(taking(), 3, "the count changed within that second");
+    let long_ago = Instant::now() - 2 * MEASURED_BEFORE_FEWER;
+    spread.taking.lock().1 = long_ago;
+    idle_for_a_second(&mut answering);
+    assert_eq!(taking(), 2);
+    let [first, second, third] = reaching();
+    assert!(
+        first > 0 && second > 0 && third == 0,
+        "{first} {second} {third}"
+    );
+
+    // 两个各忙三成，一个装不下；各忙两成，装得下 / Two at three tenths each are too much for one; at two tenths each, one will do
+    spread.fewer_if_idle(Instant::now(), 0.3);
+    assert_eq!(taking(), 2);
+    spread.fewer_if_idle(Instant::now(), 0.2);
+    assert_eq!(taking(), 1);
+    spread.fewer_if_idle(Instant::now(), 0.0);
+    assert_eq!(reaching(), [300, 0, 0], "one at the least");
+}
+
 /// TCP 上放不进一个消息的回答（超过 65535 字节，长度前缀只有两个字节）换成只带问题的 SERVFAIL：以前不发，客户端一直等到超时
 /// An answer over TCP too long for one message (over 65535 bytes, the length prefix having two
 /// bytes) gives way to a SERVFAIL with the question: it used to go unsent, the client waiting
@@ -4234,7 +4324,7 @@ async fn a_static_txt_that_does_not_fit_a_record_is_servfail_over_udp_and_tcp() 
     .expect("initialize engine");
     let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let server_addr = server.local_addr().unwrap();
-    let worker = tokio::spawn(run_udp_worker(0, Arc::clone(&server), engine.clone()));
+    let worker = tokio::spawn(run_udp_worker(0, Arc::clone(&server), engine.clone(), None));
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let (mut tcp, connection) = tcp_connection(engine).await;
 
