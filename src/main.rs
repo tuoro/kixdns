@@ -460,7 +460,8 @@ async fn run_dns_server(
     let panel_observer = None;
     let mut engine = Engine::builder(cfg)
         .listener_label(listener_label.clone())
-        .config_source(&config, &config_source);
+        .config_source(&config, &config_source)
+        .udp_pool_sharers(bound.udp_threads() + 1);
     if let Some(observer) = engine_observer(panel_observer, debug) {
         engine = engine.observer(observer);
     }

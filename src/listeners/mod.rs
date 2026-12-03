@@ -110,6 +110,19 @@ impl BoundListeners {
         self.doh_error.as_deref()
     }
 
+    /// 有几个 UDP worker 在自己的线程上跑（见 [`Self::serve`]），内核不分报文的系统上没有：上游的 UDP socket 池要和
+    /// 它们平分（见 `EngineBuilder::udp_pool_sharers`）
+    /// How many UDP workers run on threads of their own (see [`Self::serve`]), none where the
+    /// kernel does not spread datagrams: the upstream UDP socket pool is shared out with them
+    /// (see `EngineBuilder::udp_pool_sharers`)
+    pub fn udp_threads(&self) -> usize {
+        if crate::socket_utils::SPREADS_DATAGRAMS {
+            self.udp.iter().map(|udp| udp.sockets.len()).sum()
+        } else {
+            0
+        }
+    }
+
     /// 开始答。内核分报文的系统上，每个 UDP worker 在自己的线程上跑自己的运行时，等上游的查询和上游的 UDP socket 也都
     /// 留在这个线程上（见 `spawn_udp_thread`）；`on_park` 在这些线程闲下来时调用，和主运行时的线程一样
     /// Starts answering. Where the kernel spreads datagrams each UDP worker runs a runtime of its
@@ -122,7 +135,6 @@ impl BoundListeners {
         all_handles: &mut Vec<tokio::task::JoinHandle<()>>,
         on_park: fn(),
     ) -> anyhow::Result<()> {
-        let threads = self.udp.iter().map(|udp| udp.sockets.len()).sum();
         for BoundUdp {
             addr,
             family,
@@ -133,7 +145,7 @@ impl BoundListeners {
             info!(bind_addr = %addr, workers, "Starting {family} UDP workers");
             if crate::socket_utils::SPREADS_DATAGRAMS {
                 for (worker_id, socket) in sockets.into_iter().enumerate() {
-                    spawn_udp_thread(worker_id, family, socket, engine, threads, on_park)?;
+                    spawn_udp_thread(worker_id, family, socket, engine, on_park)?;
                 }
             } else {
                 for socket in sockets {
@@ -169,52 +181,66 @@ impl BoundListeners {
 /// 一个 UDP worker 放到自己的线程上，跑自己的单线程运行时。多线程运行时只有一个线程在等网络事件，别的线程靠它叫醒、把
 /// 任务偷过去跑：几个 worker 都在收发时，任务、上游 socket 和回答就在核之间来回搬，两个核压满时未命中只有一个核的 1.3 倍。
 /// 各跑各的以后 worker 收到的查询从头到尾在一个线程上：等上游的查询起在这个运行时里，上游的 UDP socket 也是它自己的一份
-/// （`threads` 个线程平分那个池，见 `Engine::with_own_udp_sockets`），两个核压满时未命中到 1.5 倍，命中在来源分得匀时
-/// 到 2 倍，没压满时每个查询的 CPU 也少一成上下；一个核时不比原来慢。代价是同一个来源端口的查询只用得上一个核，等上游的
-/// 那部分不再分给别的核：两个核、只有一个来源端口压满时未命中少 17%，CPU 用一半。socket 在这个运行时里登记，建不起来时
-/// 启动失败，和主运行时上的一样
+/// （见 `Engine::with_own_udp_sockets`），两个核压满时未命中到 1.5 倍，命中在来源分得匀时到 2 倍，没压满时每个查询的
+/// CPU 也少一成上下；一个核时不比原来慢。代价是同一个来源端口的查询只用得上一个核，等上游的那部分不再分给别的核：两个核、
+/// 只有一个来源端口压满时未命中少 17%，CPU 用一半。运行时和 socket 都在这个线程上建，建不起来时启动失败，和主运行时上
+/// 的一样；运行时也只在这个线程上丢：在跑着运行时的线程上丢另一个运行时会 panic
 /// Puts one UDP worker on a thread of its own, running a single-thread runtime of its own. A
 /// multi-thread runtime has one thread waiting for network events, the others being woken by
 /// it to steal tasks: with several workers receiving and sending, tasks, upstream sockets and
 /// replies keep moving between cores, and two saturated cores gave 1.3 times one core's misses.
 /// On its own, a worker's query stays on one thread from start to end: a query waiting on an
-/// upstream is spawned in this runtime, whose upstream UDP sockets are its own too (the
-/// `threads` threads share out the pool, see `Engine::with_own_udp_sockets`), two saturated
-/// cores giving 1.5 times the misses and, with the sources spread evenly, twice the hits, a
-/// query below saturation taking about a tenth less CPU too; one core is no slower than
-/// before. The cost: queries from one source port use one core only, the part waiting on
-/// upstreams no longer going to the others: on two cores a single source port saturating
-/// them gets 17% fewer misses, for half the CPU. The sockets are registered in this runtime,
-/// and failing to make them fails the start, as on the main runtime
+/// upstream is spawned in this runtime, whose upstream UDP sockets are its own too (see
+/// `Engine::with_own_udp_sockets`), two saturated cores giving 1.5 times the misses and, with
+/// the sources spread evenly, twice the hits, a query below saturation taking about a tenth
+/// less CPU too; one core is no slower than before. The cost: queries from one source port use
+/// one core only, the part waiting on upstreams no longer going to the others: on two cores a
+/// single source port saturating them gets 17% fewer misses, for half the CPU. The runtime and
+/// the sockets are made on this thread, and failing to make them fails the start, as on the
+/// main runtime; the runtime is dropped on this thread alone too, as dropping one on a thread
+/// running another panics
 fn spawn_udp_thread(
     worker_id: usize,
     family: &'static str,
     socket: std::net::UdpSocket,
     engine: &Engine,
-    threads: usize,
     on_park: fn(),
 ) -> anyhow::Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .on_thread_park(on_park)
-        .build()
-        .context("build a UDP worker's runtime")?;
-    // worker 是运行时里的一个任务，线程只等着它：直接拿它当 `block_on` 的 future 的话，运行时每次轮到它之前都先查一遍
-    // 网络事件，一个核压满时未命中慢 7%
-    // The worker is a task in the runtime and the thread merely waits on it: as the future given
-    // to `block_on`, the runtime would poll for network events each time before getting to it,
-    // 7% slower on misses with one core saturated
-    let worker = {
-        let _in_runtime = runtime.enter();
-        let socket = Arc::new(UdpSocket::from_std(socket)?);
-        let engine = engine.clone().with_own_udp_sockets(threads)?;
-        tokio::spawn(run_udp_worker(worker_id, socket, engine))
-    };
+    let engine = engine.clone();
+    let (started, wait) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name(format!("udp-{family}-{worker_id}"))
-        .spawn(move || runtime.block_on(worker))
+        .spawn(move || {
+            let start = || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .on_thread_park(on_park)
+                    .build()?;
+                // worker 是运行时里的一个任务，线程只等着它：直接拿它当 `block_on` 的 future 的话，运行时每次轮到它
+                // 之前都先查一遍网络事件，一个核压满时未命中慢 7%
+                // The worker is a task in the runtime and the thread merely waits on it: as the
+                // future given to `block_on`, the runtime would poll for network events each
+                // time before getting to it, 7% slower on misses with one core saturated
+                let worker = {
+                    let _in_runtime = runtime.enter();
+                    let socket = Arc::new(UdpSocket::from_std(socket)?);
+                    let engine = engine.with_own_udp_sockets()?;
+                    tokio::spawn(run_udp_worker(worker_id, socket, engine))
+                };
+                anyhow::Ok((runtime, worker))
+            };
+            match start() {
+                Ok((runtime, worker)) => {
+                    let _ = started.send(Ok(()));
+                    let _ = runtime.block_on(worker);
+                }
+                Err(err) => {
+                    let _ = started.send(Err(err));
+                }
+            }
+        })
         .context("start a UDP worker's thread")?;
-    Ok(())
+    wait.recv()?.context("start a UDP worker")
 }
 
 /// 在 `addr` 上开 TCP 监听口，TCP 和入站 DoH 都用它，和 UDP 一样按 [`listen_addrs`] 拆开。以前入站 DoH 直接绑

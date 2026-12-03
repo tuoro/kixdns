@@ -96,9 +96,22 @@ pub struct EngineBuilder {
     listener_label: String,
     observer: Option<Arc<dyn EngineObserver>>,
     config_source: Option<(PathBuf, String)>,
+    udp_pool_sharers: usize,
 }
 
 impl EngineBuilder {
+    /// 上游 UDP socket 池由几处平分（默认 1，不分）：引擎自己一处，在自己线程上跑的 UDP worker 各一处（见
+    /// `Engine::with_own_udp_sockets`）。每处是 `udp_pool_size` 的这么多分之一，至少一个 socket，合起来不超过原来
+    /// 那一池：句柄和端口够开一池的地方照样起得来
+    /// How many share out the upstream UDP socket pool (1 by default, nobody): the engine itself
+    /// and each UDP worker running on a thread of its own (see `Engine::with_own_udp_sockets`).
+    /// Each gets that fraction of `udp_pool_size`, a socket at least, together no more than the
+    /// one pool: where descriptors and ports allow one pool, starting still works
+    pub fn udp_pool_sharers(mut self, sharers: usize) -> Self {
+        self.udp_pool_sharers = sharers.max(1);
+        self
+    }
+
     /// Listener label used for `listener_label` pipeline selectors (default: `"default"`).
     pub fn listener_label(mut self, label: impl Into<String>) -> Self {
         self.listener_label = label.into();
@@ -124,7 +137,12 @@ impl EngineBuilder {
     /// data, and report the initial configuration (generation `1`) to the
     /// observer.
     pub fn build(self) -> anyhow::Result<Engine> {
-        let engine = Engine::build(self.cfg, self.listener_label, self.observer)?;
+        let engine = Engine::build(
+            self.cfg,
+            self.listener_label,
+            self.observer,
+            self.udp_pool_sharers,
+        )?;
         let source = self.config_source.as_ref();
         engine.report_config_loaded(
             1,
@@ -149,6 +167,7 @@ impl Engine {
             listener_label: "default".to_string(),
             observer: None,
             config_source: None,
+            udp_pool_sharers: 1,
         }
     }
 
@@ -173,14 +192,14 @@ impl Engine {
         self
     }
 
-    /// 上游的 UDP socket 换成自己的一份，建在调用它的运行时里，大小是那个池的 `threads` 分之一：给在自己线程上跑的
-    /// UDP worker 用（见 `listeners::spawn_udp_thread`），查询发出去和回答收回来就都在这个线程上。别的照样共用
-    /// Swaps the upstream UDP sockets for a set of its own, made in the runtime calling this and
-    /// one `threads`-th of the pool in size: for a UDP worker running on its own thread (see
+    /// 上游的 UDP socket 换成自己的一份，和原来那份一样大，建在调用它的运行时里：给在自己线程上跑的 UDP worker 用
+    /// （见 `listeners::spawn_udp_thread`），查询发出去和回答收回来就都在这个线程上。别的照样共用
+    /// Swaps the upstream UDP sockets for a set of its own, as large as the one it had and made
+    /// in the runtime calling this: for a UDP worker running on its own thread (see
     /// `listeners::spawn_udp_thread`), so that sending a query and receiving its reply both
     /// happen on that thread. Everything else stays shared
-    pub(crate) fn with_own_udp_sockets(mut self, threads: usize) -> anyhow::Result<Self> {
-        self.udp_client = Arc::new(self.udp_client.share(threads)?);
+    pub(crate) fn with_own_udp_sockets(mut self) -> anyhow::Result<Self> {
+        self.udp_client = Arc::new(self.udp_client.another()?);
         Ok(self)
     }
 
@@ -188,6 +207,7 @@ impl Engine {
         cfg: RuntimePipelineConfig,
         listener_label: String,
         observer: Option<Arc<dyn EngineObserver>>,
+        udp_pool_sharers: usize,
     ) -> anyhow::Result<Self> {
         // 响应缓存：容量由配置控制（默认 10000 份，见 `new_cache`），应答留到没用为止（见 `phases::kept_past_ttl`）
         // Response cache: capacity from the settings, answers kept until of no use (see
@@ -221,8 +241,10 @@ impl Engine {
         // Collect TCP upstreams for warmup / 收集 TCP upstream 用于预热
         let tcp_upstreams = super::upstream::tcp_upstreams(&state.load().pipeline);
 
-        let udp_client =
-            Arc::new(UdpClient::new(settings.udp_pool_size).context("initialize UDP client")?);
+        let udp_client = Arc::new(
+            UdpClient::new(settings.udp_pool_size / udp_pool_sharers)
+                .context("initialize UDP client")?,
+        );
         // 上游的主机名经 bootstrap 的服务器解析，用的是上面这个 UDP 客户端 / Upstream host names are
         // resolved through the bootstrap servers, by the UDP client above
         let bootstrap = Bootstrap::new(&settings.bootstrap, Arc::clone(&udp_client));
