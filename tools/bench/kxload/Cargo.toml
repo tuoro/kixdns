@@ -8,5 +8,3 @@ opt-level = 3
 panic = "abort"
 strip = true
 
-[dependencies]
-libc = "0.2"

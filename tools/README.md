@@ -2,6 +2,11 @@
 
 本目录包含浏览器配置编辑器、编辑器 smoke-check 页面，以及一个用于查看 GeoSite .dat 标签的独立源码文件。
 
+## bench/
+
+tools/bench/ 是回环压测与 A/B 工具（kxload 压测器、假上游、ab.sh），只做编排，不改产品代码。
+构建、用法和结果阅读见 [bench/README.md](bench/README.md)。
+
 ## config_editor.html
 
 tools/config_editor.html 是一个静态 HTML 配置编辑器。它使用 Vue 3、Bootstrap 5 和 Mermaid CDN 资源，因此打开时浏览器需要访问对应公共 CDN。

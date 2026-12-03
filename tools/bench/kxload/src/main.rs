@@ -1,13 +1,22 @@
-//! Closed-loop DNS load: each socket keeps `window` queries in flight and sends the next as one is answered.
-//! usage: kxload <addr> <seconds> <sockets> <window> <names>
-//!   names = 0: every query a new name (all cache misses); names = N: cycle N fixed names (hits once warm)
-//! prints: answered, per second, timed out, p50 / p99 in microseconds
+//! Closed-loop UDP DNS load against a resolver: each socket keeps `window` queries in flight and sends
+//! the next one as an answer comes back, so a saturated resolver always has work queued.
+//!
+//! usage:
+//!   kxload <addr> <seconds> <sockets> <window> <names>   drive closed-loop load for `seconds`
+//!   kxload serve <addr>                                  fake upstream: one A record, TTL 60
+//!
+//!   names = 0: every query is a new name (all cache misses)
+//!   names = N: cycle N fixed names, so a warm cache serves hits
+//!   sockets: client sockets (= threads, one source port each)
+//!   window:  queries in flight per socket; sockets x window is the total in flight
+//!
+//! prints: answered=<N> qps=<N> failed=<N> timed_out=<N> p50=<us>us p99=<us>us
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub fn query(buf: &mut Vec<u8>, id: u16, first: &str, second: &str) {
+fn query(buf: &mut Vec<u8>, id: u16, first: &str, second: &str) {
     buf.clear();
     buf.extend_from_slice(&id.to_be_bytes());
     buf.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
@@ -36,35 +45,13 @@ fn serve(addr: &str) {
     }
 }
 
-#[cfg(target_os = "linux")]
-mod count;
-mod pace;
-mod spin;
-#[cfg(target_os = "linux")]
-mod prof;
-
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    #[cfg(target_os = "linux")]
-    if a.len() == 4 && a[1] == "count" {
-        return count::run(a[2].parse().unwrap(), a[3].parse().unwrap());
-    }
-    #[cfg(target_os = "linux")]
-    if a.len() >= 4 && a[1] == "prof" {
-        return prof::run(a[2].parse().unwrap(), a[3].parse().unwrap(), a.get(4).map_or(500, |h| h.parse().unwrap()));
-    }
-    if a.len() >= 7 && a[1] == "pace" {
-        let phases = a[6..].iter().map(|p| p.split_once(':').map(|(r, s)| (r.parse().unwrap(), s.parse().unwrap())).unwrap()).collect();
-        return pace::run(&a[2], a[3].parse().unwrap(), a[4].parse().unwrap(), a[5].parse().unwrap(), phases);
-    }
     if a.len() == 3 && a[1] == "serve" {
         return serve(&a[2]);
     }
-    if a.len() == 7 {
-        return spin::run(&a[1], a[2].parse().unwrap(), a[3].parse().unwrap(), a[4].parse().unwrap(), a[5].parse().unwrap(), a[6].parse().unwrap());
-    }
     if a.len() != 6 {
-        eprintln!("usage: kxload <addr> <seconds> <sockets> <window> <names> [sockets-per-thread]");
+        eprintln!("usage: kxload <addr> <seconds> <sockets> <window> <names> | kxload serve <addr>");
         std::process::exit(2);
     }
     let (addr, seconds) = (a[1].clone(), a[2].parse::<u64>().unwrap());
