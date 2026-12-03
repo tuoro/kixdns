@@ -426,7 +426,6 @@ mod geosite_tests {
                         client_ip: IpAddr::from([192, 0, 2, 1]),
                         client_mac: None,
                         edns_present: false,
-                        client_country: crate::matcher::geoip::ClientCountry::Unknown,
                     },
                     GeoManagers::empty(),
                 ),

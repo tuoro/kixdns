@@ -16,7 +16,6 @@ use smallvec::SmallVec;
 use crate::cache::{CacheEntry, CachedQuestion};
 use crate::ecs_scope::EcsReach;
 use crate::matcher::advanced_rule::{PrecomputedAction, StaticAnswer, StaticRecords};
-use crate::matcher::geoip::{ClientCountry, ClientCountryOwned};
 use crate::matcher::{Requester, RequesterKey, RuntimePipelineConfig};
 use crate::observe::{
     CacheHit, CacheHitKind, DecisionDetail, DecisionKind, DecisionMade, EngineObserver,
@@ -618,10 +617,6 @@ impl Engine {
         // MAC is looked up here once too, and goes on to the full path as it is (see
         // `Engine::client_mac`)
         let client_mac = self.client_mac(&state, peer.ip());
-        // 国别也只查这一次：选 pipeline、算键、求值规则都用它（见 `EngineInner::client_country`）
-        // The country is looked up once too: choosing the pipeline, working out the keys and
-        // evaluating the rules all use it (see `EngineInner::client_country`)
-        let client_country = state.client_country(peer.ip());
         // 选 pipeline、算键、求值规则都看这一份，GeoIP、GeoSite 数据也是它带着的那份（见 `EngineInner::geo`），交给完整
         // 路径的也是它
         // Choosing the pipeline, working out the keys and evaluating the rules all look at this
@@ -634,7 +629,6 @@ impl Engine {
             client_ip: peer.ip(),
             client_mac,
             edns_present: q.edns_present,
-            client_country,
         };
         let pipeline_opt = self.pick_pipeline(&state, &facts);
 
@@ -710,9 +704,7 @@ impl Engine {
                 qclass: q.qclass,
                 flags: q.flags,
             };
-            let slot = state
-                .question(pipeline, &asked, requester, client_country)
-                .slot();
+            let slot = state.question(pipeline, &asked, requester).slot();
 
             if let Some(hit) = self.cache_get(slot, &view, &asked) {
                 let elapsed_secs = crate::proto_utils::saturating_u64_to_u32(
@@ -729,8 +721,7 @@ impl Engine {
                 {
                     // 和完整路径一样照读出的请求查（见 `Request::lookup`）/ Looked up by the request as
                     // read, as on the full path (see `Request::lookup`)
-                    let head = RequestHead::quick(&q, name_of(pipeline), client_mac)
-                        .with_client_country(client_country);
+                    let head = RequestHead::quick(&q, name_of(pipeline), client_mac);
                     let request = head.request(&state, packet, peer, q.client_subnet, start);
                     let mut log = response_log(pipeline);
                     let reply = crate::proto_utils::reply_as_asked(
@@ -948,8 +939,7 @@ impl Engine {
         // async path with the query as read, the pipeline picked and the configuration that
         // picked it, parsed no second time (see `Engine::handle_packet_full`)
         Some(FastPathResponse::AsyncNeeded(PreParsedData {
-            head: RequestHead::quick(&q, name_of(pipeline_opt), client_mac)
-                .with_client_country(client_country),
+            head: RequestHead::quick(&q, name_of(pipeline_opt), client_mac),
             state: arc_swap::Guard::into_inner(state),
         }))
     }
@@ -1272,7 +1262,6 @@ impl Engine {
         // 请求从这里开始：客户端的 MAC 只查这一次（见 `Engine::client_mac`）/ The request starts
         // here: the client's MAC is looked up this once (see `Engine::client_mac`)
         let client_mac = self.client_mac(state, client);
-        let client_country = state.client_country(client);
         let pipeline_of = |head: (&str, RecordType, DNSClass, bool)| {
             let (qname, qtype, qclass, edns_present) = head;
             let facts = crate::matcher::RequestFacts {
@@ -1282,7 +1271,6 @@ impl Engine {
                 client_ip: client,
                 client_mac,
                 edns_present,
-                client_country,
             };
             self.pick_pipeline(state, &facts)
                 .map_or_else(|| Arc::from(NO_PIPELINE), |pipeline| pipeline.id.clone())
@@ -1295,9 +1283,7 @@ impl Engine {
                 DNSClass::from(q.qclass),
                 q.edns_present,
             ));
-            return Ok(
-                RequestHead::quick(&q, pipeline_id, client_mac).with_client_country(client_country)
-            );
+            return Ok(RequestHead::quick(&q, pipeline_id, client_mac));
         }
         let name_end = crate::proto_utils::question_name_end(packet).ok_or(UnreadableQuery)?;
         let req = Message::from_bytes(packet).map_err(|_| UnreadableQuery)?;
@@ -1321,7 +1307,6 @@ impl Engine {
             question_end: name_end + 4,
             client_ecs: crate::proto_utils::client_subnet(packet),
             client_mac,
-            client_country: ClientCountryOwned::from(client_country),
         })
     }
 
@@ -1726,10 +1711,6 @@ struct RequestHead {
     /// 请求开头查到的客户端 MAC（见 `Engine::client_mac`）/ The client's MAC looked up as the
     /// request started (see `Engine::client_mac`)
     client_mac: Option<crate::neighbor::Mac>,
-    /// 请求的国别查过没有、是什么（见 [`ClientCountryOwned`]）：快速路径查了，读好的请求带着它走
-    /// Whether the request's country was looked up, and what it is (see
-    /// [`ClientCountryOwned`]): the fast path's answer goes along with the request as read
-    client_country: ClientCountryOwned,
     pipeline_id: Arc<str>,
 }
 
@@ -1752,17 +1733,8 @@ impl RequestHead {
             question_end: q.question_end,
             client_ecs: q.client_subnet,
             client_mac,
-            client_country: ClientCountryOwned::Unknown,
             pipeline_id,
         }
-    }
-
-    /// 国别已经查过的请求（见 [`ClientCountry`]）：不照着同一份数据再查一次
-    /// The request with its country looked up already (see [`ClientCountry`]): the same data is
-    /// not looked up again
-    fn with_client_country(mut self, country: ClientCountry<'_>) -> Self {
-        self.client_country = ClientCountryOwned::from(country);
-        self
     }
 
     /// 这样读出来的请求：`packet` 是它的包，来自 `peer`、带着 `ecs`，从 `start` 起照配置 `state` 处理。它不是后台刷新，
@@ -1796,10 +1768,6 @@ impl RequestHead {
                 edns: self.edns_present,
                 ecs,
             },
-            client_country: self
-                .client_country
-                .known()
-                .unwrap_or_else(|| state.client_country(peer.ip())),
             start,
             refresh: None,
             observed: None,
@@ -1828,10 +1796,6 @@ pub(crate) struct Request<'a> {
     pub(crate) peer: SocketAddr,
     /// Who is asking (address, EDNS, the client's own ECS) / 谁在问（地址、EDNS、客户端自己的 ECS）
     pub(crate) requester: Requester,
-    /// 请求的客户端国别（见 [`ClientCountry`]）：配置里有 geoip_country 时在请求开头查一次，键和规则共用
-    /// The request's client country (see [`ClientCountry`]): looked up once at the request's start
-    /// when the configuration uses geoip_country, shared by the keys and the rules
-    pub(crate) client_country: ClientCountry<'a>,
     pub(crate) start: Instant,
     /// For a background refresh, the entry it renews; the request is one exactly when it is
     /// given / 后台刷新时它要更新的条目，有它就是后台刷新
@@ -1851,7 +1815,6 @@ impl Request<'_> {
             client_ip: self.requester.address,
             client_mac: self.requester.mac,
             edns_present: self.requester.edns,
-            client_country: self.client_country,
         }
     }
 
@@ -1883,12 +1846,7 @@ impl Request<'_> {
     /// picked): requesters told apart by its rules
     fn keys(&self, id: &str, pipeline: Option<&crate::matcher::RuntimePipeline>) -> CacheKeys {
         self.state
-            .question(
-                pipeline,
-                &self.cached_question(id),
-                self.requester,
-                self.client_country,
-            )
+            .question(pipeline, &self.cached_question(id), self.requester)
             .keys()
     }
 
@@ -4628,7 +4586,6 @@ mod tests {
             pipeline_id_index: FxHashMap::default(),
             warnings: Vec::new(),
             reads_client_mac: false,
-            reads_client_country: false,
         }
     }
 

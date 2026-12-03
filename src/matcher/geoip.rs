@@ -11,52 +11,6 @@ use serde::Deserialize;
 use super::dat_reader::DatReader;
 use crate::watcher::FileStamp;
 
-/// 一次请求里客户端国别查过没有、查出来是什么：一个请求只问 MMDB 一次，键和匹配器共用这一份
-/// Whether one request's client country has been looked up, and what it came to: a request asks
-/// the MMDB once, and its keys and matchers share the answer
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ClientCountry<'a> {
-    /// 还没查 / Not looked up yet
-    #[default]
-    Unknown,
-    /// 查过了：有国家代码，或者这个地址在库里的记录没有国别 / Looked up: a country code, or the
-    /// address's record has none
-    Known(Option<&'a str>),
-}
-
-/// 一次请求的国别结论，自己拿着那一份（见 [`ClientCountry`]）：写在读好的请求里，交给异步路径时跟着走，
-/// 不必照着同一份数据再查一次
-/// One request's country verdict, owning what it came to (see [`ClientCountry`]): kept on the
-/// request as read, it goes along to the async path instead of looking the same data up again
-#[derive(Clone, Debug, Default)]
-pub enum ClientCountryOwned {
-    /// 还没查 / Not looked up yet
-    #[default]
-    Unknown,
-    /// 查过了：有国家代码，或者这个地址在库里的记录没有国别 / Looked up: a country code, or the
-    /// address's record has none
-    Known(Option<Arc<str>>),
-}
-
-impl ClientCountryOwned {
-    /// 查过的结论，还没查时为 None / What it came to, or None when it was not looked up
-    pub(crate) fn known(&self) -> Option<ClientCountry<'_>> {
-        match self {
-            Self::Unknown => None,
-            Self::Known(country) => Some(ClientCountry::Known(country.as_deref())),
-        }
-    }
-}
-
-impl From<ClientCountry<'_>> for ClientCountryOwned {
-    fn from(country: ClientCountry<'_>) -> Self {
-        match country {
-            ClientCountry::Unknown => Self::Unknown,
-            ClientCountry::Known(country) => Self::Known(country.map(Arc::from)),
-        }
-    }
-}
-
 /// MaxMind GeoLite2-Country 数据库结构，字符串直接借用数据库里的字节
 /// MaxMind GeoLite2-Country database structure, its strings borrowed from the database's bytes
 #[derive(Deserialize)]
@@ -436,60 +390,35 @@ impl GeoIpManager {
         self.matches_any_tag(ip, &[Arc::from(tag.to_ascii_uppercase())])
     }
 
-    /// `ip` 的国家代码，按这份数据里的 MMDB；没有 MMDB 数据时是 None。一个请求查一次，之后交
-    /// [`Self::matches_any_tag_with`] 用
-    /// The country code of `ip` under this data's MMDB; None without one. A request asks once and
-    /// hands it to [`Self::matches_any_tag_with`]
-    #[inline]
-    pub fn country(&self, ip: IpAddr) -> Option<&str> {
-        self.mmdb.as_ref()?.country(ip)
-    }
-
-    /// [`Self::matches_any_tag_with`] 的国别还没查时 / [`Self::matches_any_tag_with`] with the
-    /// country not looked up yet
-    #[inline]
-    pub fn matches_any_tag(&self, ip: IpAddr, tags: &[Arc<str>]) -> bool {
-        self.matches_any_tag_with(ip, tags, ClientCountry::Unknown)
-    }
-
-    /// IP 是否属于 `tags` 里的哪个标签，客户端国别 `country` 查过没有、是什么已经知道（见 [`ClientCountry`]）：
-    /// 查过了就不再为每个国家代码问 MMDB。其余同 [`Self::matches_any_tag`]。
-    /// `tags` 已是大写：规则写的国家代码和标签编译时就转了大写（见 `matcher::normalize_geoip_country_codes`），
-    /// 数据文件里的读进来时转
-    /// Whether an IP belongs to any of `tags`, with whether the client's country has been looked up,
-    /// and what it is, known already (see [`ClientCountry`]): once it has, the MMDB is not asked
-    /// again for each country code. Otherwise as [`Self::matches_any_tag`]. `tags` are uppercase
-    /// already: the country codes and tags rules write are uppercased as they compile (see
+    /// IP 是否属于 `tags` 里的哪个标签。`tags` 已是大写：规则写的国家代码和标签编译时就转了大写（见
+    /// `matcher::normalize_geoip_country_codes`），数据文件里的读进来时转
+    /// Whether an IP belongs to any of `tags`. `tags` are uppercase already: the country codes and
+    /// tags rules write are uppercased as they compile (see
     /// `matcher::normalize_geoip_country_codes`), and those of data files as they are read
     #[inline]
-    pub fn matches_any_tag_with(
-        &self,
+    pub fn matches_any_tag(&self, ip: IpAddr, tags: &[Arc<str>]) -> bool {
+        self.matches_any_tag_asking_once(ip, tags, &mut None)
+    }
+
+    /// 同 [`Self::matches_any_tag`]，`ip` 的国家代码查过就在 `mmdb_country` 里：同一个地址判断几组标签时只查一次
+    /// As [`Self::matches_any_tag`], the country code of `ip` kept in `mmdb_country` once asked: judging one
+    /// address by several sets of tags asks the MMDB once
+    #[inline]
+    pub(crate) fn matches_any_tag_asking_once<'a>(
+        &'a self,
         ip: IpAddr,
         tags: &[Arc<str>],
-        country: ClientCountry<'_>,
+        mmdb_country: &mut Option<Option<&'a str>>,
     ) -> bool {
-        // 用到国家代码时才查 MMDB，只查一次；请求已经查过时不再查
-        // The MMDB is asked once, and only when a country code needs it; not at all once the
-        // request has already looked it up
-        let mut mmdb_country: Option<Option<&str>> = match country {
-            ClientCountry::Unknown => None,
-            ClientCountry::Known(country) => Some(country),
-        };
-
         for tag in tags {
             let tag = tag.as_ref();
             if let Some(mmdb) = &self.mmdb
                 && is_country_tag(tag)
             {
-                let code = match mmdb_country {
-                    Some(code) => code,
-                    None => {
-                        let code = mmdb.country(ip);
-                        mmdb_country = Some(code);
-                        code
-                    }
-                };
-                if code.is_some_and(|country_code| country_code.eq_ignore_ascii_case(tag)) {
+                if mmdb_country
+                    .get_or_insert_with(|| mmdb.country(ip))
+                    .is_some_and(|country_code| country_code.eq_ignore_ascii_case(tag))
+                {
                     return true;
                 }
                 continue;
@@ -1788,5 +1717,56 @@ mod tests {
             assert_eq!(record_country(&found), want, "{ip}");
             assert_eq!(mmdb.country(ip), want, "{ip}");
         }
+    }
+
+    /// 传进来已有国别时按它判断，不再查库；没有时查一次、把查到的留在那里，同一个地址判断下一组标签时接着用；
+    /// 标签都不是国家代码时不查，也不留结论
+    /// A country handed in is what it judges by, the database not asked again; without one it asks,
+    /// leaving what it found there for the next set of tags about the same address; with no country
+    /// code among the tags it asks nothing and leaves none
+    #[test]
+    fn the_country_is_asked_once_for_several_sets_of_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.dat");
+        std::fs::write(&source, build_dat("CN", Some(([192, 0, 2, 0], 24)), None)).unwrap();
+        let mmdb = dir.path().join("country.mmdb");
+        crate::matcher::geoip_converter::convert_dat_to_mmdb(&source, &mmdb, None).unwrap();
+        let mut mgr = GeoIpManager::default();
+        mgr.use_mmdb(&mmdb, &GeoIpManager::default()).unwrap();
+        let named = dir.path().join("named.dat");
+        std::fs::write(
+            &named,
+            build_dat("CLOUDFLARE", Some(([203, 0, 113, 0], 24)), None),
+        )
+        .unwrap();
+        mgr.load_from_dat_file(&named).unwrap();
+
+        let ip: IpAddr = "192.0.2.7".parse().unwrap();
+        let cn = [Arc::from("CN")];
+        let us = [Arc::from("US")];
+
+        // 库里是 CN，传进来的结论说没有：按传进来的判 / The database says CN, the country handed in
+        // says none: it goes by the one handed in
+        let mut asked = Some(None);
+        assert!(!mgr.matches_any_tag_asking_once(ip, &cn, &mut asked));
+        assert_eq!(asked, Some(None), "the country handed in is left as it was");
+
+        // 没有结论时查一次，第二组接着用这一份 / Without one it asks once, the second set going by
+        // what the first found
+        let mut asked = None;
+        assert!(mgr.matches_any_tag_asking_once(ip, &cn, &mut asked));
+        assert_eq!(asked, Some(Some("CN")));
+        assert!(!mgr.matches_any_tag_asking_once(ip, &us, &mut asked));
+
+        // 标签都不是国家代码：不查库，也不留结论 / No tag is a country code: the database is not
+        // asked, and nothing is left behind
+        let named = [Arc::from("CLOUDFLARE")];
+        let mut asked = None;
+        assert!(mgr.matches_any_tag_asking_once(
+            "203.0.113.7".parse().unwrap(),
+            &named,
+            &mut asked
+        ));
+        assert_eq!(asked, None);
     }
 }

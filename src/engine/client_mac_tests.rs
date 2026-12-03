@@ -233,11 +233,7 @@ fn requester_keys_keep_clients_with_different_macs_apart() {
                 edns: false,
                 ecs: None,
             };
-            scope.key(
-                requester,
-                &geoip,
-                crate::matcher::geoip::ClientCountry::Unknown,
-            )
+            scope.key(requester, &geoip)
         };
         let device = key("192.168.1.10", Some(DEVICE));
         assert_ne!(device, key("192.168.1.20", Some(OTHER_DEVICE)));

@@ -25,7 +25,6 @@ use regex::{Regex, RegexBuilder};
 use rustc_hash::FxHashMap;
 
 use crate::config::{self, Action, MatchOperator, PipelineConfig};
-use crate::matcher::geoip::ClientCountry;
 use crate::neighbor::Mac;
 use crate::notice::{Notice, Said};
 
@@ -245,12 +244,6 @@ pub struct RuntimePipelineConfig {
     /// up its client's MAC at its start (see `Engine::client_mac`), and a configuration without
     /// one never reads the neighbor table
     pub reads_client_mac: bool,
-    /// 有没有哪个规则或 pipeline_select 用 geoip_country：有才在每个请求开头查一次客户端的国别（见
-    /// `EngineInner::client_country`），没有的配置一次 MMDB 也不读
-    /// Whether any rule or pipeline_select uses geoip_country: only then does each request look up
-    /// its client's country once at its start (see `EngineInner::client_country`), and a
-    /// configuration without one never reads the MMDB
-    pub reads_client_country: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -700,14 +693,9 @@ impl RuntimePipelineConfig {
         let rules = (pipelines.iter().flat_map(|p| &p.rules))
             .flat_map(|rule| &rule.matchers)
             .map(|m| &m.matcher);
-        let (mut reads_client_mac, mut reads_client_country) = (false, false);
-        for matcher in select.chain(rules) {
-            match matcher {
-                RuntimeMatcher::ClientMac { .. } => reads_client_mac = true,
-                RuntimeMatcher::GeoipCountry { .. } => reads_client_country = true,
-                _ => {}
-            }
-        }
+        let reads_client_mac = select
+            .chain(rules)
+            .any(|m| matches!(m, RuntimeMatcher::ClientMac { .. }));
         let mut runtime = Self {
             settings: cfg.settings,
             pipeline_select,
@@ -715,7 +703,6 @@ impl RuntimePipelineConfig {
             pipeline_id_index,
             warnings,
             reads_client_mac,
-            reads_client_country,
         };
         let geo = config::geo_tags_without_data(
             &runtime.settings,
@@ -923,7 +910,6 @@ impl RuntimeMatcher {
             client_ip,
             client_mac,
             edns_present,
-            client_country,
         } = *facts;
         match self {
             RuntimeMatcher::Any => true,
@@ -936,8 +922,7 @@ impl RuntimeMatcher {
             RuntimeMatcher::ClientMac { mac } => client_mac == Some(*mac),
             RuntimeMatcher::DomainRegex { regex } => regex.is_match(qname),
             RuntimeMatcher::GeoipCountry { country_codes } => {
-                geo.geoip
-                    .matches_any_tag_with(client_ip, country_codes, client_country)
+                geo.geoip.matches_any_tag(client_ip, country_codes)
             }
             RuntimeMatcher::GeoipPrivate { expect } => {
                 crate::matcher::geoip::is_private_ip(client_ip) == *expect
@@ -979,10 +964,6 @@ pub struct RequestFacts<'a> {
     /// request found in the host's neighbor table at its start (see [`Requester::mac`])
     pub client_mac: Option<Mac>,
     pub edns_present: bool,
-    /// 请求的客户端国别查过没有、是什么（见 [`ClientCountry`]）：配置里有国别的地方才查，一个请求一次
-    /// Whether the request's client country has been looked up, and what it is (see
-    /// [`ClientCountry`]): only when the configuration has somewhere to use it, once a request
-    pub client_country: ClientCountry<'a>,
 }
 
 #[cfg(test)]
@@ -997,7 +978,6 @@ impl<'a> RequestFacts<'a> {
             client_ip: IpAddr::from([127, 0, 0, 1]),
             client_mac: None,
             edns_present: false,
-            client_country: ClientCountry::Unknown,
         }
     }
 }
@@ -1392,7 +1372,6 @@ mod tests {
                                 client_ip: IpAddr::from([192, 0, 2, 1]),
                                 client_mac: None,
                                 edns_present: false,
-                                client_country: ClientCountry::Unknown,
                             },
                             GeoManagers::empty(),
                         )
@@ -1673,7 +1652,6 @@ mod tests {
                 client_ip: IpAddr::from([192, 0, 2, 1]),
                 client_mac: None,
                 edns_present: false,
-                client_country: ClientCountry::Unknown,
             };
             let geo = GeoManagers::empty();
             [
@@ -2263,7 +2241,6 @@ mod tests {
             client_ip: ip,
             client_mac: None,
             edns_present: false,
-            client_country: ClientCountry::Unknown,
         };
         let geo = &GeoManagers {
             geoip: Arc::new(manager),
@@ -2746,126 +2723,5 @@ mod keeps_decisions_tests {
             "response_actions_on_match": [{ "type": "static_response", "rcode": "NXDOMAIN" }],
         }]));
         assert!(!pipeline.keeps_decisions);
-    }
-}
-
-#[cfg(test)]
-mod client_country_tests {
-    use serde_json::{Value, json};
-
-    use super::geoip::{ClientCountry, GeoIpManager};
-    use super::{GeoManagers, RequestFacts, Requester, RuntimeMatcher, RuntimePipelineConfig};
-    use hickory_proto::rr::{DNSClass, RecordType};
-    use std::sync::Arc;
-
-    /// 规则是 `rules`、pipeline_select 是 `select` 的运行时配置 / The runtime configuration whose
-    /// rules are `rules` and whose pipeline_select is `select`
-    fn runtime(rules: Value, select: Value) -> RuntimePipelineConfig {
-        let raw = json!({
-            "settings": { "default_upstream": "127.0.0.1:9", "min_ttl": 0 },
-            "pipeline_select": select,
-            "pipelines": [{ "id": "main", "rules": rules }]
-        });
-        RuntimePipelineConfig::from_config(serde_json::from_value(raw).expect("parse config"))
-            .expect("build runtime config")
-    }
-
-    fn geoip_rule() -> Value {
-        json!([{ "name": "r",
-            "matchers": [{ "type": "geoip_country", "country_codes": ["CN"] }],
-            "actions": [{ "type": "forward" }] }])
-    }
-
-    /// 192.0.2.0/24 是 CN 的 MMDB（连同读它的目录）/ An MMDB saying 192.0.2.0/24 is CN (with the
-    /// directory it was read from)
-    fn manager_with_country() -> (tempfile::TempDir, GeoIpManager) {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("source.json");
-        std::fs::write(
-            &source,
-            r#"{"entries":[{"country_code":"CN","ips":["192.0.2.0/24"]}]}"#,
-        )
-        .unwrap();
-        let mmdb = dir.path().join("country.mmdb");
-        crate::matcher::geoip_converter::convert_dat_to_mmdb(&source, &mmdb, None).unwrap();
-        let mut manager = GeoIpManager::default();
-        manager.use_mmdb(&mmdb, &GeoIpManager::default()).unwrap();
-        (dir, manager)
-    }
-
-    /// 配了 geoip_country 的配置才在请求开头查国别，规则和 pipeline_select 都算
-    /// Only a configuration using geoip_country looks the country up at a request's start, rules
-    /// and pipeline_select alike
-    #[test]
-    fn only_configurations_using_the_country_read_it() {
-        assert!(runtime(geoip_rule(), json!([])).reads_client_country);
-        assert!(runtime(
-            json!([{ "name": "r", "matchers": [{ "type": "any" }], "actions": [{ "type": "forward" }] }]),
-            json!([{ "pipeline": "main",
-                "matchers": [{ "type": "geoip_country", "country_codes": ["CN"] }] }]),
-        )
-        .reads_client_country);
-        assert!(
-            !runtime(
-                json!([{ "name": "r", "matchers": [{ "type": "any" }], "actions": [{ "type": "forward" }] }]),
-                json!([]),
-            )
-            .reads_client_country
-        );
-    }
-
-    /// 国别已经查过时，geoip_country 按请求带来的那份判断，不再问 MMDB
-    /// With the country looked up already, geoip_country judges by what the request carries and
-    /// does not ask the MMDB again
-    #[test]
-    fn a_known_country_answers_geoip_country() {
-        let (_dir, manager) = manager_with_country();
-        let geo = GeoManagers {
-            geoip: Arc::new(manager),
-            ..GeoManagers::default()
-        };
-        let matcher = RuntimeMatcher::GeoipCountry {
-            country_codes: vec![Arc::from("CN")],
-        };
-        fn facts<'a>(country: ClientCountry<'a>) -> RequestFacts<'a> {
-            RequestFacts {
-                qname: "example.com",
-                qtype: RecordType::A,
-                qclass: DNSClass::IN,
-                client_ip: "192.0.2.7".parse().unwrap(),
-                client_mac: None,
-                edns_present: false,
-                client_country: country,
-            }
-        }
-        assert!(matcher.matches(&facts(ClientCountry::Unknown), &geo));
-        assert!(matcher.matches(&facts(ClientCountry::Known(Some("cn"))), &geo));
-        assert!(!matcher.matches(&facts(ClientCountry::Known(Some("US"))), &geo));
-        assert!(!matcher.matches(&facts(ClientCountry::Known(None)), &geo));
-    }
-
-    /// 国别已经查过时，键按请求带来的那份算：不分大小写，和库里的写法一致
-    /// With the country looked up already, the key goes by what the request carries: case is
-    /// ignored, as the database's writing is
-    #[test]
-    fn a_known_country_tells_requesters_apart_in_the_key() {
-        let runtime = runtime(geoip_rule(), json!([]));
-        let scope = &runtime.pipelines[0].requester;
-        let (_dir, geoip) = manager_with_country();
-        let requester = Requester {
-            address: "192.0.2.7".parse().unwrap(),
-            mac: None,
-            edns: false,
-            ecs: None,
-        };
-        let unknown = scope.key(requester, &geoip, ClientCountry::Unknown);
-        let cn = scope.key(requester, &geoip, ClientCountry::Known(Some("cn")));
-        let cn_upper = scope.key(requester, &geoip, ClientCountry::Known(Some("CN")));
-        let us = scope.key(requester, &geoip, ClientCountry::Known(Some("US")));
-        let none = scope.key(requester, &geoip, ClientCountry::Known(None));
-        assert_eq!(unknown, cn, "the database and the request both say CN");
-        assert_eq!(cn, cn_upper, "case is ignored");
-        assert_ne!(cn, us, "the request's verdict wins over the database's");
-        assert_eq!(us, none, "both say the address is not CN");
     }
 }

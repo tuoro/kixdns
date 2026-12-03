@@ -2,7 +2,6 @@ use crate::cache::CachedQuestion;
 use crate::config::{Action, EcsMode, GlobalSettings, MatchOperator};
 use crate::ecs::EcsKey;
 use crate::engine::Engine;
-use crate::matcher::geoip::ClientCountry;
 use crate::matcher::{
     GeoManagers, Requester, RequesterKey, ResponsePhase, RuntimeMatcher, RuntimeMatcherWithOp,
     RuntimePipeline, RuntimePipelineConfig, RuntimeResponseMatcher, RuntimeResponseMatcherWithOp,
@@ -16,7 +15,6 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::mem::discriminant;
-use std::net::IpAddr;
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -441,19 +439,6 @@ impl EngineInner {
             .unwrap_or(self.no_pipeline_namespace)
     }
 
-    /// 请求的客户端国别，按这份状态的数据查一次（见 [`ClientCountry`]）：配置里没有用 geoip_country 的地方时
-    /// 不查，返回 [`ClientCountry::Unknown`]
-    /// The client's country for a request, looked up once against this state's data (see
-    /// [`ClientCountry`]): not looked up when the configuration has no geoip_country anywhere, and
-    /// [`ClientCountry::Unknown`] then
-    #[inline]
-    pub(crate) fn client_country(&self, address: IpAddr) -> ClientCountry<'_> {
-        if !self.pipeline.reads_client_country {
-            return ClientCountry::Unknown;
-        }
-        ClientCountry::Known(self.geo.geoip.country(address))
-    }
-
     /// `requester` 在 `asked` 所属的 pipeline（`pipeline` 是它，选不到时为 None）下问的问题（见 [`KeyedQuestion`]）：命名
     /// 空间是这份配置给那个 pipeline 的，请求方部分按它的规则分辨 `requester`。快速路径和请求的键都照它算
     /// The question `requester` asks under the pipeline `asked` is of (`pipeline` being it, None
@@ -465,7 +450,6 @@ impl EngineInner {
         pipeline: Option<&RuntimePipeline>,
         asked: &CachedQuestion<'q>,
         requester: Requester,
-        client_country: ClientCountry<'_>,
     ) -> KeyedQuestion<'q> {
         KeyedQuestion {
             namespace: self.cache_namespace(asked.pipeline_id),
@@ -475,7 +459,7 @@ impl EngineInner {
             qclass: DNSClass::from(asked.qclass),
             flags: asked.flags,
             requester: pipeline.map_or(RequesterKey::NONE, |p| {
-                p.requester.key(requester, &self.geo.geoip, client_country)
+                p.requester.key(requester, &self.geo.geoip)
             }),
             client_ecs: requester.ecs,
         }

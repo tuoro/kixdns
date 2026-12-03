@@ -61,11 +61,11 @@ pub enum RequesterTest {
 }
 
 impl RequesterTest {
-    fn hash_outcome<H: Hasher>(
+    fn hash_outcome<'a, H: Hasher>(
         &self,
         requester: Requester,
-        geoip: &geoip::GeoIpManager,
-        country: geoip::ClientCountry<'_>,
+        geoip: &'a geoip::GeoIpManager,
+        country: &mut Option<Option<&'a str>>,
         hasher: &mut H,
     ) {
         match self {
@@ -73,7 +73,7 @@ impl RequesterTest {
             Self::Mac(mac) => (requester.mac == Some(*mac)).hash(hasher),
             Self::Private => geoip::is_private_ip(requester.address).hash(hasher),
             Self::Country(codes) => geoip
-                .matches_any_tag_with(requester.address, codes, country)
+                .matches_any_tag_asking_once(requester.address, codes, country)
                 .hash(hasher),
             Self::Edns => requester.edns.hash(hasher),
             Self::Subnet {
@@ -131,12 +131,7 @@ impl RequesterScope {
     /// without tests.
     /// 键里属于请求方的部分：每项依据对 `requester` 的判定，GeoIP 国家按 `geoip` 判断，也就是这个请求自己那一份数据
     /// （见 [`GeoManagers`]）。没有依据时为空。
-    pub fn key(
-        &self,
-        requester: Requester,
-        geoip: &geoip::GeoIpManager,
-        country: geoip::ClientCountry<'_>,
-    ) -> RequesterKey {
+    pub fn key(&self, requester: Requester, geoip: &geoip::GeoIpManager) -> RequesterKey {
         let judge = |subnets: bool| {
             let mut tests = self
                 .tests
@@ -145,8 +140,10 @@ impl RequesterScope {
                 .peekable();
             tests.peek()?;
             let mut hasher = rustc_hash::FxHasher::default();
+            // 几项依据都按国家判断时，这个地址只查一次 / With several tests by country, the address is looked up once
+            let mut country = None;
             for test in tests {
-                test.hash_outcome(requester, geoip, country, &mut hasher);
+                test.hash_outcome(requester, geoip, &mut country, &mut hasher);
             }
             Some(hasher.finish())
         };
@@ -455,5 +452,100 @@ pub(super) fn fill_requester_scopes(
         }
         pipeline.geo_data = geo;
         pipeline.answered_through = through;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 库里 CN、JP、DE 各一个网段，另有命名标签 CLOUDFLARE 的数据（连同读它的目录）；没有 MMDB 的标签按数据文件判断
+    /// （见 [`GeoIpManager::matches_any_tag`]）
+    /// An MMDB saying CN, JP and DE each on one network, and the named tag CLOUDFLARE's data (with the
+    /// directory read from); tags no MMDB answers are judged by the data file (see
+    /// [`GeoIpManager::matches_any_tag`])
+    fn manager_with_countries() -> (tempfile::TempDir, geoip::GeoIpManager) {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.json");
+        std::fs::write(
+            &source,
+            r#"{"entries":[
+                {"country_code":"CN","ips":["192.0.2.0/24"]},
+                {"country_code":"JP","ips":["203.0.113.0/24"]},
+                {"country_code":"DE","ips":["198.51.100.0/24"]}
+            ]}"#,
+        )
+        .unwrap();
+        let mmdb = dir.path().join("country.mmdb");
+        crate::matcher::geoip_converter::convert_dat_to_mmdb(&source, &mmdb, None).unwrap();
+        let mut manager = geoip::GeoIpManager::default();
+        manager
+            .use_mmdb(&mmdb, &geoip::GeoIpManager::default())
+            .unwrap();
+        let named = dir.path().join("named.json");
+        std::fs::write(
+            &named,
+            r#"{"entries":[{"country_code":"CLOUDFLARE","ips":["192.0.2.0/24"]}]}"#,
+        )
+        .unwrap();
+        manager.apply_parsed(
+            geoip::GeoIpManager::parse_file(&named, &["CLOUDFLARE".to_string()]).unwrap(),
+        );
+        (dir, manager)
+    }
+
+    /// 几项依据都按国家判断时算出的键，和各项各自按 [`GeoIpManager::matches_any_tag`] 判断的结果一样：查一次
+    /// 得来的国别只在算键这一处共用，判断本身不变。库里有命中其中一组的地址、库里哪组都不命中的地址、库里没有的
+    /// 地址，各组的标签里国家代码和命名标签混写着
+    /// With several tests by country the key comes out the same as judging each on its own with
+    /// [`GeoIpManager::matches_any_tag`]: the country asked once is shared within working out the
+    /// key alone, and no verdict changes. The addresses are one the database puts in one of the
+    /// groups, one it puts in none, and one it does not know; the groups write country codes and
+    /// named tags together
+    #[test]
+    fn a_key_over_several_country_tests_matches_judging_each_on_its_own() {
+        let (_dir, geoip) = manager_with_countries();
+        let codes = |names: &[&str]| names.iter().map(|name| Arc::from(*name)).collect();
+        let scope = RequesterScope {
+            tests: vec![
+                RequesterTest::Country(codes(&["CN"])),
+                RequesterTest::Country(codes(&["JP", "CLOUDFLARE"])),
+                RequesterTest::Country(codes(&["BR"])),
+            ],
+        };
+        let requester = |address: &str| Requester {
+            address: address.parse().unwrap(),
+            mac: None,
+            edns: false,
+            ecs: None,
+        };
+        for address in [
+            // 库里 CN：命中第一组，也在 CLOUDFLARE 里，命中第二组
+            // In the database as CN: the first group matches, and so does the second through
+            // CLOUDFLARE
+            "192.0.2.7",
+            // 库里 JP：只有第二组命中 / In the database as JP: only the second group matches
+            "203.0.113.7",
+            // 库里 DE：哪一组都不命中 / In the database as DE: none of the groups matches
+            "198.51.100.7",
+            // 库里没有 / Not in the database
+            "8.8.8.8",
+        ] {
+            let requester = requester(address);
+            let mut judged = rustc_hash::FxHasher::default();
+            for test in &scope.tests {
+                let RequesterTest::Country(tags) = test else {
+                    unreachable!("the scope holds country tests alone")
+                };
+                geoip
+                    .matches_any_tag(requester.address, tags)
+                    .hash(&mut judged);
+            }
+            assert_eq!(
+                scope.key(requester, &geoip).class,
+                Some(judged.finish()),
+                "{address}"
+            );
+        }
     }
 }
