@@ -60,6 +60,8 @@ GeoIP 转换选项：
 
 Linux 和 FreeBSD 上每个 UDP worker 一个 socket，内核把报文分给它们（Linux 的 SO_REUSEPORT、FreeBSD 的 SO_REUSEPORT_LB）；别的系统（macOS、OpenBSD、NetBSD、Windows）的内核不这样分，各绑一个只有一个收得到报文，所以 worker 共用一个 socket。Linux 和 FreeBSD 上每个 worker 还在自己的线程上跑：收到的查询、等上游回答的那部分、发给上游的 UDP socket 都留在这个线程上，不在核之间来回搬。Linux 上查询平时只交给一个 worker：集中在一处，一次醒来处理得多，每个查询花的 CPU 和只有一个核时一样；它忙不过来（连着一千个查询没把 socket 收空）就多一个 worker 来收，直到全部，闲下来再一个一个减回去。在收的 worker 之间查询一个一个随机分，同一个来源端口来的也分得开。FreeBSD 上内核按来源分给所有 worker，同一个来源端口来的查询只进一个 worker，只用得上一个核。UDP 端口被别的程序占着时启动失败，不和它共用。这是实现细节，不代表固定吞吐承诺。
 
+UDP socket 的收发缓冲要的是 4 MiB，成拨到达的查询先排在里面。Linux 不拒绝这个大小，只悄悄按 `net.core.rmem_max`、`net.core.wmem_max` 截短，两项默认都是 212992（约 208 KiB，接收的放得下四百多个小查询）；被截短时启动日志里有一行 info，写着实际拿到多少字节。平时用不着改：实测每秒十几万个未命中成拨到达时才丢得出包（15 万/秒丢 0.03%）。压测或者真有这么大的突发时把两项调到 4194304：`sysctl -w net.core.rmem_max=4194304 net.core.wmem_max=4194304`，写进 `/etc/sysctl.d/` 下的文件重启后还在，改完重启 KixDNS。内核不自己越过这个上限（SO_RCVBUFFORCE）：那要 CAP_NET_ADMIN，systemd unit 和 Docker 默认都不给，有的只是以 root 运行的路由器，而那里内存最紧、最用不着。
+
 ## 日志和响应统计
 
 日志订阅器默认输出文本。不接 journald 时（终端，或 OpenWrt 上 procd 写的日志文件）每行是 UTC 的 RFC 3339 时间（以 Z 结尾）、级别和消息；接 journald 时时间和优先级由 journald 记，行里的时间按系统本地时区。一条日志里带的换行（比如正则写错时重载失败的原因有好几行）：不接 journald 时写成 `\n`，一条日志只占一行；接 journald 时每行开头都是这条日志的优先级。让内核起不来的致命错误（比如配置读不了、正则写错、端口绑不上）和 panic 也照这样写成一条：开头是 `fatal:` 或 `panicked at`，级别是 ERROR（journald 下 panic 的优先级是 crit）；只在 stderr 是终端时照 Rust 原本的写法，好几行、不带时间和级别。默认过滤级别是 error；--debug 或 RUST_LOG 环境变量可以改变它。代码没有配置 JSON 日志输出。
