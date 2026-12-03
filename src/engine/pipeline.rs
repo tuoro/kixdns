@@ -172,7 +172,7 @@ impl Engine {
         // 是整条 pipeline：不读缓存，但照常写入决策。
         let whole_pipeline = resume_at == 0;
         // 规则缓存只给会存决定的 pipeline 用（见 `RuntimePipeline::keeps_decisions`）：纯转发的 pipeline 存不进，
-        // 规则缓存的问题连算都不必算
+        // 规则缓存的问题都不必算
         // The rule cache serves only a pipeline that may store decisions (see
         // `RuntimePipeline::keeps_decisions`): one that only forwards never stores, so its rule
         // question need not even be built

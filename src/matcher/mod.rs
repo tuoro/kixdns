@@ -628,11 +628,11 @@ impl RuntimePipelineConfig {
                 .flat_map(|rule| rule.matchers.iter())
                 .any(|m| matches!(m.matcher, RuntimeMatcher::DomainRegex { .. }));
             // 请求阶段的动作里能作出非转发决定的（跳转、静态应答、deny），或者有正则条件：规则缓存才可能存下东西。
-            // 回答阶段的动作不进规则缓存，不算（见 `RuleEvaluation` 只求值 `rule.actions`）
+            // 回答阶段的动作不进规则缓存，不算（规则求值只跑 `rule.actions`）
             // A request-phase action that decides something other than forwarding (a jump, a static
             // answer, deny), or a regex condition: only then may the rule cache store anything.
-            // Response-phase actions never go in, so they do not count (see `RuleEvaluation`, which
-            // evaluates `rule.actions` alone)
+            // Response-phase actions never go in, so they do not count (rule evaluation runs
+            // `rule.actions` alone)
             let keeps_decisions = matches_regex
                 || rules.iter().flat_map(|rule| &rule.actions).any(|action| {
                     matches!(action, Action::JumpToPipeline { .. })
