@@ -180,6 +180,77 @@ pub fn spread_datagrams(_socket: &Socket) -> io::Result<()> {
     Ok(())
 }
 
+/// 同一个端口上的几个 socket 里，报文只在先绑定的 `sockets` 个之间一个一个随机分，不看来源；`socket` 是其中任何一个，
+/// 都绑定以后调用，再调用一次就换成新的个数。内核自己按来源哈希分给所有 socket，一个来源端口的查询只进一个：来源少时分
+/// 不匀，只有一个来源时别的 worker 都闲着。DNS 的 UDP 查询之间没有状态，谁答都一样。装不上时（4.5 以前的内核）内核照旧
+/// 按来源分
+/// Has the datagrams spread one by one at random over the first `sockets` sockets bound on one
+/// port, whatever their source; `socket` is any of them, this is called once all are bound, and
+/// calling it again changes the count. Left alone the kernel hashes the source over all of
+/// them, one source port's queries all reaching one socket: uneven with few sources, and with a
+/// single one every other worker idle. DNS queries over UDP share no state, so any worker may
+/// answer. Where it cannot be attached (kernels before 4.5) the kernel hashes as before
+#[cfg(target_os = "linux")]
+pub fn spread_over_first(socket: &std::net::UdpSocket, sockets: usize) -> io::Result<()> {
+    let step = |code, k| libc::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf: 0,
+        k,
+    };
+    // A = 随机数；A %= sockets；返回 A / A = a random number; A %= sockets; return A
+    let mut pick = [
+        step(
+            libc::BPF_LD | libc::BPF_W | libc::BPF_ABS,
+            (libc::SKF_AD_OFF + libc::SKF_AD_RANDOM) as u32,
+        ),
+        step(libc::BPF_ALU | libc::BPF_MOD | libc::BPF_K, sockets as u32),
+        step(libc::BPF_RET | libc::BPF_A, 0),
+    ];
+    let program = libc::sock_fprog {
+        len: pick.len() as u16,
+        filter: pick.as_mut_ptr(),
+    };
+    // SAFETY: the program and its steps are valid for the call, which only reads them
+    let ret = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ATTACH_REUSEPORT_CBPF,
+            (&program as *const libc::sock_fprog).cast(),
+            std::mem::size_of_val(&program) as libc::socklen_t,
+        )
+    };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// 别的系统上分给谁改不了 / Other systems give no say over who gets a datagram
+#[cfg(not(target_os = "linux"))]
+pub fn spread_over_first(_socket: &std::net::UdpSocket, _sockets: usize) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// 调用它的线程到现在用了多少 CPU 时间；读不到的系统上是零
+/// How much CPU time the calling thread has used so far; zero where that cannot be read
+pub fn thread_cpu_time() -> Duration {
+    #[cfg(target_os = "linux")]
+    {
+        let mut used = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `used` is a valid timespec for the call to write
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut used) } == 0 {
+            return Duration::new(used.tv_sec as u64, used.tv_nsec as u32);
+        }
+    }
+    Duration::ZERO
+}
+
 /// 这个 socket 的 SO_MEMINFO：按 `SK_MEMINFO_*` 排的各项内存计数，只要到丢包数这一项，内核按给的长度填；读不到时是
 /// None。丢包数和接收缓冲都从这一次读里取
 /// This socket's SO_MEMINFO: its memory counts in `SK_MEMINFO_*` order, only as far as the drops,
