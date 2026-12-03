@@ -1,8 +1,9 @@
-//! 经 UDP 问上游：一池 socket，各占一个临时端口，用满 [`UDP_SOCKET_QUERIES`] 次换一个（RFC 5452），回答按改写过的 ID
-//! 交给等它的查询；一次收发可以发几份（见 [`UdpExchange`]）
+//! 经 UDP 问上游：一池 socket，各占一个临时端口，用满 [`UDP_SOCKET_QUERIES`] 次、又用够 [`UDP_SOCKET_KEPT_AT_LEAST`]
+//! 就换一个（RFC 5452），回答按改写过的 ID 交给等它的查询；一次收发可以发几份（见 [`UdpExchange`]）
 //! Asking upstreams over UDP: a pool of sockets, each on an ephemeral port of its own and
-//! replaced once used [`UDP_SOCKET_QUERIES`] times (RFC 5452), a reply handed by its rewritten ID
-//! to the query waiting for it; one exchange may send several copies (see [`UdpExchange`])
+//! replaced once used [`UDP_SOCKET_QUERIES`] times and for [`UDP_SOCKET_KEPT_AT_LEAST`] (RFC
+//! 5452), a reply handed by its rewritten ID to the query waiting for it; one exchange may send
+//! several copies (see [`UdpExchange`])
 
 use super::{MAX_DNS_MESSAGE_SIZE, Waiting};
 use anyhow::Context;
@@ -17,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 #[cfg(test)]
 use tokio::time::timeout;
 use tracing::debug;
@@ -36,9 +38,9 @@ type UdpInflight = (
 /// (RFC 5452 §9.1)
 type UdpInflightMap = DashMap<u16, UdpInflight, FxBuildHasher>;
 
-/// 池里的一个 socket：它在途的查询，发过多少个（见 [`UDP_SOCKET_QUERIES`]），和收它回答的任务。还在等回答的查询各拿着
-/// 一份，所以换下来以后也照样收得到它们的回答；最后一份放下时停掉接收任务，socket 随之关掉
-/// One socket of the pool: its queries in flight, how many it has sent (see
+/// 池里的一个 socket：它在途的查询，发过多少个、从什么时候用起（见 [`UDP_SOCKET_QUERIES`]），和收它回答的任务。还在等
+/// 回答的查询各拿着一份，所以换下来以后也照样收得到它们的回答；最后一份放下时停掉接收任务，socket 随之关掉
+/// One socket of the pool: its queries in flight, how many it has sent and since when (see
 /// [`UDP_SOCKET_QUERIES`]), and the task receiving its replies. Every query still waiting for a
 /// reply holds it too, so once replaced it still takes their replies; the last let go of stops
 /// the receiving task, and the socket closes with it
@@ -46,6 +48,7 @@ struct UdpSocketState {
     socket: Arc<tokio::net::UdpSocket>,
     inflight: Arc<UdpInflightMap>,
     sent: std::sync::atomic::AtomicU32,
+    since: Instant,
     reader: tokio::task::AbortHandle,
 }
 
@@ -56,17 +59,32 @@ impl Drop for UdpSocketState {
 }
 
 /// 一个 socket 发出这么多个查询以后，换成系统另挑端口的新 socket（RFC 5452 §9.2）：一个端口要是一直用下去，猜出或者
-/// 探出来（像 SAD DNS 那样借 ICMP 的限速去扫）一次就一直有效；一个端口最多用这么多次，查询越多换得越快。也不每个
+/// 探出来（像 SAD DNS 那样借 ICMP 的限速去扫）一次就一直有效。也不每个
 /// 查询都换：每个新端口在防火墙的连接跟踪里占一条、留一分钟，OpenWrt 上每秒两百来个未命中就能把表占满，满了整台路由器
 /// 的新连接都被丢掉；每个查询单开 socket 的未命中还多花四分之一的 CPU
 /// After sending this many queries a socket is replaced by a new one, on another port the system
 /// picks (RFC 5452 §9.2): a port kept for good stays good for ever once guessed or probed
-/// (through the ICMP rate limit, as SAD DNS does), so a port serves this many at most, replaced
-/// the faster the more queries come. Nor is it replaced every query: each
+/// (through the ICMP rate limit, as SAD DNS does). Nor is it replaced every query: each
 /// new port takes an entry in the firewall's connection tracking for a minute, a couple of
 /// hundred misses a second fill the table on OpenWrt, and with it full the whole router drops
 /// new connections; a socket per query also costs a miss a quarter more CPU
 const UDP_SOCKET_QUERIES: u32 = 64;
+
+/// 发满了 [`UDP_SOCKET_QUERIES`] 个查询的 socket 也至少用这么久再换。只按个数换，查询越多端口开得越快：每秒二十万个
+/// 未命中就是每秒三千个新端口，连接跟踪的表（OpenWrt 上一万多条）几秒就满，满了往上游发不出去（EPERM，查询回
+/// SERVFAIL），整台路由器的新连接也被丢掉，局域网里一台设备刷随机子域名就做得到；建和关 socket 还让每个未命中多花
+/// 百分之五的 CPU。有这个下限，一池 64 个 socket 每秒最多换六七个，表里最多占一千来条。查询少的时候一个端口发满
+/// 那么多个本来就比这久，照旧
+/// A socket that has sent its [`UDP_SOCKET_QUERIES`] queries is kept at least this long before it
+/// is replaced. By count alone, the more queries the faster ports open: two hundred thousand
+/// misses a second are three thousand new ports a second, filling the connection tracking table
+/// (some ten thousand entries on OpenWrt) within seconds; with it full nothing is sent to
+/// upstreams (EPERM, the queries answered SERVFAIL) and the whole router drops new connections,
+/// which one device on the local network flooding random subdomains is enough for. Making and
+/// closing the sockets also costs a miss five percent more CPU. With this floor a pool of 64
+/// sockets replaces six or seven a second at most, holding a thousand or so entries. With few
+/// queries a port takes longer than this to send that many anyway, as before
+const UDP_SOCKET_KEPT_AT_LEAST: Duration = Duration::from_secs(10);
 
 /// 池里第 `idx` 个 UDP socket 接收出错：记下来，给出歇多久再接着收，None 是马上接着收。
 ///
@@ -157,8 +175,8 @@ fn hand_over_udp_reply(idx: usize, inflight: &UdpInflightMap, reply: &mut [u8], 
     }
 }
 
-/// 池里的 socket 各在一个位置上，用满 [`UDP_SOCKET_QUERIES`] 次换成新的 / The pool's sockets each in a
-/// place of their own, replaced once used [`UDP_SOCKET_QUERIES`] times
+/// 池里的 socket 各在一个位置上，换成新的见 [`UdpClient::note_sent`] / The pool's sockets each in a place
+/// of their own, replaced as [`UdpClient::note_sent`] tells
 type UdpPool = Box<[ArcSwap<UdpSocketState>]>;
 
 pub struct UdpClient {
@@ -279,6 +297,7 @@ impl UdpClient {
             socket,
             inflight,
             sent: std::sync::atomic::AtomicU32::new(0),
+            since: Instant::now(),
             reader,
         }
     }
@@ -418,22 +437,27 @@ impl UdpClient {
         })
     }
 
-    /// `state`（从池里第 `idx` 个位置 `slot` 上取的，`v6` 那一族）又发出了一个查询。用满 [`UDP_SOCKET_QUERIES`] 次就在
-    /// `slot` 上换一个新的 socket，但只在 `slot` 上还是它时换：从取出它到数到这一次之间，别的查询可能已经把它换下来了，
-    /// 这时再换会把刚换上去、还没怎么用的那个也换掉。建不出新的（描述符用光了）就接着用这个，再用满一轮时再换
+    /// `state`（从池里第 `idx` 个位置 `slot` 上取的，`v6` 那一族）又发出了一个查询。每用满 [`UDP_SOCKET_QUERIES`] 次看
+    /// 一次它用了多久（时钟也就只读这一次），够 [`UDP_SOCKET_KEPT_AT_LEAST`] 了就在 `slot` 上换一个新的 socket，但只在
+    /// `slot` 上还是它时换：从取出它到数到这一次之间，别的查询可能已经把它换下来了，这时再换会把刚换上去、还没怎么用的
+    /// 那个也换掉。还没用够久，或者建不出新的（描述符用光了），就接着用这个，再用满一轮时再看
     /// `state` (taken from `slot`, place `idx` of the pool, of the `v6` family) has sent one more
-    /// query. Once used [`UDP_SOCKET_QUERIES`] times it is replaced on `slot` by a new socket, but
-    /// only while `slot` still holds it: between taking it and counting this query another query
-    /// may have replaced it already, and replacing then would replace the one just put in, hardly
-    /// used yet. One that cannot be made (out of descriptors) leaves this one in use, replaced
-    /// after another round
+    /// query. Every [`UDP_SOCKET_QUERIES`] times it is used, how long it has been in use is looked
+    /// at (the only time the clock is read), and after [`UDP_SOCKET_KEPT_AT_LEAST`] it is
+    /// replaced on `slot` by a new socket, but only while `slot` still holds it: between taking it
+    /// and counting this query another query may have replaced it already, and replacing then
+    /// would replace the one just put in, hardly used yet. One not in use that long yet, or with
+    /// no new one to be made (out of descriptors), stays in use and is looked at after another
+    /// round
     fn note_sent(
         slot: &ArcSwap<UdpSocketState>,
         idx: usize,
         state: &Arc<UdpSocketState>,
         v6: bool,
     ) {
-        if !(state.sent.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(UDP_SOCKET_QUERIES) {
+        if !(state.sent.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(UDP_SOCKET_QUERIES)
+            || state.since.elapsed() < UDP_SOCKET_KEPT_AT_LEAST
+        {
             return;
         }
         let (domain, bind_addr) = udp_family(v6);
