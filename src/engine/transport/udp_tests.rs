@@ -88,15 +88,29 @@ async fn udp_send_randomizes_transaction_id_and_source_port() {
     );
 }
 
-/// 一个 socket 发满 [`UDP_SOCKET_QUERIES`] 个查询就换成另一个端口上的新 socket。以前池里的端口用到进程结束
-/// A socket that has sent [`UDP_SOCKET_QUERIES`] queries is replaced by a new one on another
-/// port. The pool's ports used to last the process
+/// 把时钟拨过 [`UDP_SOCKET_KEPT_AT_LEAST`]：池里现有的 socket 都算用够久了 / Moves the clock past
+/// [`UDP_SOCKET_KEPT_AT_LEAST`], so every socket now in the pool counts as in use long enough
+async fn age_udp_sockets() {
+    tokio::time::pause();
+    tokio::time::advance(UDP_SOCKET_KEPT_AT_LEAST).await;
+    tokio::time::resume();
+}
+
+/// 一个 socket 发满 [`UDP_SOCKET_QUERIES`] 个查询、又用够 [`UDP_SOCKET_KEPT_AT_LEAST`]，才换成另一个端口上的新
+/// socket：刚用上就发满的接着用，到下一轮发满时再看。以前池里的端口用到进程结束，后来发满就换，一阵洪泛每秒开几千个端口
+/// A socket is replaced by a new one on another port once it has sent [`UDP_SOCKET_QUERIES`]
+/// queries and been in use for [`UDP_SOCKET_KEPT_AT_LEAST`]: one that sent them straight away
+/// stays, looked at again after another round. The pool's ports used to last the process, then
+/// were replaced on the count alone, a flood opening thousands of ports a second
 #[tokio::test]
-async fn a_udp_socket_moves_to_another_port_after_its_queries() {
+async fn a_udp_socket_moves_to_another_port_after_its_queries_and_time() {
     let (upstream, seen) = spawn_udp_upstream(|query| vec![echo_answer(query)]).await;
     let client = UdpClient::new(1).expect("create UDP client");
     let per_socket = UDP_SOCKET_QUERIES as usize;
-    for _ in 0..2 * per_socket + 1 {
+    for sent in 0..2 * per_socket + 1 {
+        if sent == per_socket {
+            age_udp_sockets().await;
+        }
         client
             .send(
                 &udp_test_query("turn.example."),
@@ -107,12 +121,9 @@ async fn a_udp_socket_moves_to_another_port_after_its_queries() {
             .expect("query answered");
     }
     let ports: Vec<u16> = seen.lock().unwrap().iter().map(|(_, port)| *port).collect();
-    let rounds: Vec<&[u16]> = ports.chunks(per_socket).collect();
-    for round in &rounds {
-        assert!(round.iter().all(|port| *port == round[0]), "{round:?}");
-    }
-    assert_ne!(rounds[0][0], rounds[1][0]);
-    assert_ne!(rounds[1][0], rounds[2][0]);
+    let (kept, replaced) = ports.split_at(2 * per_socket);
+    assert!(kept.iter().all(|port| *port == kept[0]), "{kept:?}");
+    assert_ne!(replaced[0], kept[0]);
 }
 
 /// 换 socket 只换数满的那一个：取了旧 socket 的查询在它换下来以后又把它数满一轮，池里刚换上的新 socket 留着。以前不看
@@ -123,6 +134,7 @@ async fn a_udp_socket_moves_to_another_port_after_its_queries() {
 #[tokio::test]
 async fn a_socket_replaced_already_is_not_replaced_again() {
     let client = UdpClient::new(1).expect("create UDP client");
+    age_udp_sockets().await;
     let old = client.pool[0].load_full();
     old.sent.store(UDP_SOCKET_QUERIES - 1, Ordering::Relaxed);
     UdpClient::note_sent(&client.pool[0], 0, &old, false);
@@ -167,6 +179,7 @@ async fn a_query_in_flight_is_answered_after_its_socket_is_replaced() {
         }
     });
     let client = UdpClient::new(1).expect("create UDP client");
+    age_udp_sockets().await;
     let query = udp_test_query("held.example.");
     let mut first = UdpExchange::new(&client, &query, &upstream);
     first.send(()).await.expect("sent");
