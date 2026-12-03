@@ -59,6 +59,13 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
+alive() { # pid what log
+  kill -0 "$1" 2>/dev/null && return
+  echo "ab: $2 exited:" >&2
+  tail -n 20 "$3" >&2
+  exit 1
+}
+
 digest() { # file
   if command -v md5sum >/dev/null 2>&1; then md5sum "$1" | awk '{ print $1 }'
   elif command -v md5 >/dev/null 2>&1; then md5 -q "$1"
@@ -130,18 +137,11 @@ run_one() { # round index program
   log=$work/kernel.log
   start_kernel "$prog" "$log"
   sleep 1
-  if ! kill -0 "$kernel_pid" 2>/dev/null; then
-    echo "ab: kernel exited during startup: $prog" >&2
-    tail -n 20 "$log" >&2
-    exit 1
-  fi
+  alive "$upstream_pid" "fake upstream" "$work/upstream.log"
+  alive "$kernel_pid" "$prog" "$log"
   if [ "$names" -ne 0 ]; then
     load 1 >/dev/null 2>&1 || die "warmup load failed for $prog"
-    if ! kill -0 "$kernel_pid" 2>/dev/null; then
-      echo "ab: kernel exited during the warmup: $prog" >&2
-      tail -n 20 "$log" >&2
-      exit 1
-    fi
+    alive "$kernel_pid" "$prog" "$log"
   fi
   base=$(ticks "$kernel_pid") || base=
   out=$(load "$seconds") || die "kxload failed for $prog"
@@ -164,7 +164,7 @@ run_one() { # round index program
   cpu=- kern=-
   if [ "$linux" = 1 ] && [ -n "$base" ] && [ -n "$after" ]; then
     d=$((after - base))
-    cpu=$(awk -v d="$d" -v t="$tck" -v n="$answered" 'BEGIN { printf "%.1f", d * 1000000 / (t * n) }')
+    cpu=$(awk -v d="$d" -v t="$tck" -v n="$answered" 'BEGIN { printf "%.3f", d * 1000000 / (t * n) }')
     kern=$(awk -v d="$d" -v t="$tck" -v s="$seconds" 'BEGIN { printf "%.1f", d * 100 / (t * s) }')
   fi
   cpu_show=$cpu kern_show=$kern
@@ -208,7 +208,7 @@ while [ "$i" -le "$programs" ]; do
   med=$(median "$work/qps.$i" '%.0f')
   [ -n "$first_med" ] || first_med=$med
   rel=$(awk -v m="$med" -v f="$first_med" 'BEGIN { if (f <= 0) printf "n/a"; else printf "%+.1f%%", (m - f) * 100 / f }')
-  cpu_med=$(median "$work/cpu.$i" '%.1f')
+  cpu_med=$(median "$work/cpu.$i" '%.3f')
   if [ "$cpu_med" = - ]; then cpu_show=-; else cpu_show="${cpu_med}us"; fi
   p99_med=$(median "$work/p99.$i" '%.0f')
   if [ "$p99_med" = - ]; then p99_show=-; else p99_show="${p99_med}us"; fi

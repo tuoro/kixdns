@@ -63,7 +63,7 @@ tools/bench/ab.sh tools/bench/kxload/target/release/kxload tools/bench/configs/p
 
 ## 怎么看结果
 
-1. 先看 `kernel=`：接近 100% 才说明内核占满单核，QPS 才有比较意义；没打满就不要比 QPS。
+1. 先看 `kernel=`：接近 100% ×（`KERNEL_CPU` 给的核数）才说明内核打满，QPS 才有比较意义；没打满就不要比 QPS。
 2. `failed`、`timed_out` 不为 0 时先解决丢包（看开头 `rmem_max` 提示），否则数字不可信。
 3. 再看 `cpu/query_median`（每查询 CPU）、`qps_median`、`p99_median`；`rel` 以第一个程序为基线。
 4. 测量期间别编译、别跑其它吃 CPU 的程序；回环数字只能同机相对比较，不代表产品容量。
