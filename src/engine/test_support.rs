@@ -494,6 +494,21 @@ pub(super) fn first_a(reply: &[u8]) -> Option<Ipv4Addr> {
     }
 }
 
+/// 应答的 RCODE / A reply's RCODE
+pub(super) fn rcode(reply: &[u8]) -> ResponseCode {
+    Message::from_vec(reply).unwrap().metadata.response_code
+}
+
+/// 从某个客户端地址发来的查询（端口固定）/ A query from one client address, on the fixed port
+pub(super) fn peer_of(client: &str) -> SocketAddr {
+    format!("{client}:53000").parse().unwrap()
+}
+
+/// 一条 `any` 匹配器的 JSON / One `any` matcher's JSON
+pub(super) fn any_matcher() -> Value {
+    json!({ "type": "any" })
+}
+
 /// 走完整路径 / Through the full path
 pub(super) async fn ask(engine: &Engine, packet: &[u8], peer: SocketAddr) -> Bytes {
     tokio::time::timeout(Duration::from_secs(5), engine.handle_packet(packet, peer))

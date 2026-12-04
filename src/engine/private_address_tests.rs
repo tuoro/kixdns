@@ -7,7 +7,7 @@
 //! of `ecs`). This pins the two paths of `geoip_private`: the client's source address and the
 //! addresses in an answer.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 use std::str::FromStr;
 
 use hickory_proto::op::{Message, MessageType, OpCode, Query};
@@ -15,6 +15,7 @@ use hickory_proto::rr::rdata::{A, AAAA};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use serde_json::json;
 
+use crate::engine::test_support::peer_of;
 use crate::engine::test_support::{self as support, counting_settings, engine_from, first_a};
 
 /// 客户端不是内网地址时的静态应答 / The static answer for a client not on a local network
@@ -29,10 +30,6 @@ fn query(name: &str) -> Vec<u8> {
     request.metadata.recursion_desired = true;
     request.add_query(Query::query(Name::from_str(name).unwrap(), RecordType::A));
     request.to_vec().unwrap()
-}
-
-fn peer(client: &str) -> SocketAddr {
-    format!("{client}:53000").parse().unwrap()
 }
 
 /// `geoip_private` 的两条路，来源地址和应答里的地址，按同一份内网地址判断：0.0.0.0、255.255.255.255，运营商级 NAT 和
@@ -105,13 +102,13 @@ async fn geoip_private_counts_every_local_network_address() {
         ("100.100.100.100", PRIVATE_CLIENT),
     ] {
         assert_eq!(
-            answer(support::ask(&engine, &query("client.test."), peer(client)).await),
+            answer(support::ask(&engine, &query("client.test."), peer_of(client)).await),
             Some(expected),
             "{client}"
         );
     }
     // 应答里的地址 / The address in an answer
-    let public = peer("198.51.100.7");
+    let public = peer_of("198.51.100.7");
     for (label, private) in [
         ("zero", true),
         ("broadcast", true),

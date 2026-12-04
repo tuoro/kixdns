@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::config::Transport;
 use crate::engine::Engine;
+use crate::engine::test_support::rcode;
 use crate::engine::test_support::{
     Throttling, Warnings, answering_upstream_after, ask, counting_settings, first_a, peer, upstream,
 };
@@ -165,10 +166,6 @@ fn query(name: &str) -> Vec<u8> {
     query.metadata.recursion_desired = true;
     query.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
     query.to_vec().unwrap()
-}
-
-fn rcode(reply: &[u8]) -> ResponseCode {
-    Message::from_vec(reply).unwrap().metadata.response_code
 }
 
 /// 回了 429 的 DoH 上游，下一次合并转发不问它，也不算一次尝试；答案照样从别的上游来。429 那次是

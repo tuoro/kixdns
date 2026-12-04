@@ -4,7 +4,7 @@
 //! answer instead of asking again: for a `forward` rule, for an `allow` rule, and on the
 //! path after a response jump alike.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -14,6 +14,7 @@ use hickory_proto::rr::{Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::BinDecodable;
 use serde_json::json;
 
+use crate::engine::test_support::peer_of;
 use crate::engine::test_support::{
     self as support, Upstream, counting_settings, engine_from, first_a,
 };
@@ -52,16 +53,12 @@ fn query() -> Vec<u8> {
     request.to_vec().unwrap()
 }
 
-fn peer(client: &str) -> SocketAddr {
-    format!("{client}:53000").parse().unwrap()
-}
-
 /// 两个请求同时问，各自拿到的地址 / Two requests at once, and the address each gets
 async fn ask_at_once(engine: &crate::engine::Engine, clients: [&str; 2]) -> [Option<Ipv4Addr>; 2] {
     let packet = query();
     let (one, two) = tokio::join!(
-        support::ask(engine, &packet, peer(clients[0])),
-        support::ask(engine, &packet, peer(clients[1]))
+        support::ask(engine, &packet, peer_of(clients[0])),
+        support::ask(engine, &packet, peer_of(clients[1]))
     );
     [first_a(&one), first_a(&two)]
 }
@@ -159,8 +156,8 @@ async fn rcodes_at_once(
 ) -> [(hickory_proto::op::ResponseCode, Option<Ipv4Addr>); 2] {
     let packet = query();
     let (one, two) = tokio::join!(
-        support::ask(engine, &packet, peer("10.0.0.1")),
-        support::ask(engine, &packet, peer("10.0.0.2"))
+        support::ask(engine, &packet, peer_of("10.0.0.1")),
+        support::ask(engine, &packet, peer_of("10.0.0.2"))
     );
     let read = |reply: &[u8]| {
         let message = Message::from_bytes(reply).expect("parse reply");
@@ -333,8 +330,8 @@ async fn waiters_get_what_a_failed_forward_ends_in() {
         }));
         let packet = query();
         let (one, two) = tokio::join!(
-            support::ask(&engine, &packet, peer("10.0.0.1")),
-            support::ask(&engine, &packet, peer("10.0.0.2"))
+            support::ask(&engine, &packet, peer_of("10.0.0.1")),
+            support::ask(&engine, &packet, peer_of("10.0.0.2"))
         );
         let read = |reply: &[u8]| {
             let message = Message::from_bytes(reply).expect("parse reply");
@@ -378,10 +375,10 @@ async fn every_reply_carries_its_own_query_id() {
     let id_of = |reply: &[u8]| u16::from_be_bytes([reply[0], reply[1]]);
     let (first, second) = (with_id(0x1111), with_id(0x2222));
     let (one, two) = tokio::join!(
-        support::ask(&engine, &first, peer("10.0.0.1")),
-        support::ask(&engine, &second, peer("10.0.0.2"))
+        support::ask(&engine, &first, peer_of("10.0.0.1")),
+        support::ask(&engine, &second, peer_of("10.0.0.2"))
     );
-    let three = support::ask(&engine, &with_id(0x3333), peer("10.0.0.3")).await;
+    let three = support::ask(&engine, &with_id(0x3333), peer_of("10.0.0.3")).await;
     assert_eq!(up.queries(), 1, "one asked, one waited, one hit the cache");
     assert_eq!(
         [id_of(&one), id_of(&two), id_of(&three)],
@@ -405,7 +402,7 @@ async fn waiters_line_up_again_when_the_leader_is_cancelled() {
     let packet = query();
     let ask = |client: String| {
         let (engine, packet) = (engine.clone(), packet.clone());
-        tokio::spawn(async move { support::ask(&engine, &packet, peer(&client)).await })
+        tokio::spawn(async move { support::ask(&engine, &packet, peer_of(&client)).await })
     };
     let leader = ask("10.0.0.1".to_string());
     tokio::time::timeout(Duration::from_secs(2), async {

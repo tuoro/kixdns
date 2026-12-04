@@ -13,6 +13,7 @@ use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RecordType};
 use serde_json::{Value, json};
 
+use crate::engine::test_support::any_matcher;
 use crate::engine::test_support::{
     answering_upstream, ask, counting_settings, engine_from, first_a, peer,
 };
@@ -32,10 +33,6 @@ fn query(name: &str) -> Vec<u8> {
 
 fn rule(name: &str, matcher: Value, action: Value) -> Value {
     json!({ "name": name, "matchers": [matcher], "actions": [action] })
-}
-
-fn any() -> Value {
-    json!({ "type": "any" })
 }
 
 fn jump_to(pipeline: &str) -> Value {
@@ -70,8 +67,8 @@ async fn the_fast_path_answers_from_the_cache_behind_a_jump() {
     let engine = engine_with(
         json!({}),
         json!([
-            { "id": "main", "rules": [rule("jump", any(), jump_to("other"))] },
-            { "id": "other", "rules": [rule("all", any(), json!({ "type": "forward", "upstream": upstream.address }))] }
+            { "id": "main", "rules": [rule("jump", any_matcher(), jump_to("other"))] },
+            { "id": "other", "rules": [rule("all", any_matcher(), json!({ "type": "forward", "upstream": upstream.address }))] }
         ]),
     );
     ask(&engine, &query("name.test."), peer()).await;
@@ -88,8 +85,8 @@ async fn the_fast_path_answers_a_static_rule_behind_a_jump() {
     let engine = engine_with(
         json!({}),
         json!([
-            { "id": "main", "rules": [rule("jump", any(), jump_to("other"))] },
-            { "id": "other", "rules": [rule("static", any(), answer_static())] }
+            { "id": "main", "rules": [rule("jump", any_matcher(), jump_to("other"))] },
+            { "id": "other", "rules": [rule("static", any_matcher(), answer_static())] }
         ]),
     );
     let reply = fast_answer(&engine, "name.test.").expect("answered on the fast path");
@@ -110,9 +107,9 @@ async fn the_fast_path_follows_a_jump_the_rule_cache_keeps() {
         json!([
             { "id": "main", "rules": [
                 rule("domestic", json!({ "type": "geo_site", "value": "cn" }), jump_to("domestic")),
-                rule("rest", any(), answer_static())
+                rule("rest", any_matcher(), answer_static())
             ]},
-            { "id": "domestic", "rules": [rule("all", any(), json!({ "type": "forward", "upstream": upstream.address }))] }
+            { "id": "domestic", "rules": [rule("all", any_matcher(), json!({ "type": "forward", "upstream": upstream.address }))] }
         ]),
     );
     let mut cn = crate::matcher::geosite::GeoSiteManager::default();
@@ -134,9 +131,9 @@ async fn the_fast_path_follows_a_jump_the_rule_cache_keeps() {
 #[tokio::test]
 async fn the_fast_path_jumps_no_more_than_the_jump_limit() {
     let chain = json!([
-        { "id": "main", "rules": [rule("first", any(), jump_to("middle"))] },
-        { "id": "middle", "rules": [rule("second", any(), jump_to("last"))] },
-        { "id": "last", "rules": [rule("static", any(), answer_static())] }
+        { "id": "main", "rules": [rule("first", any_matcher(), jump_to("middle"))] },
+        { "id": "middle", "rules": [rule("second", any_matcher(), jump_to("last"))] },
+        { "id": "last", "rules": [rule("static", any_matcher(), answer_static())] }
     ]);
     let short = engine_with(json!({ "response_jump_limit": 1 }), chain.clone());
     assert_eq!(fast_answer(&short, "name.test."), None);

@@ -26,6 +26,7 @@ use hickory_proto::serialize::binary::BinDecodable;
 use serde_json::{Value, json};
 
 use crate::engine::Engine;
+use crate::engine::test_support::any_matcher;
 use crate::engine::test_support::{
     answering_rcode, answering_upstream, answering_upstream_after, ask, engine_from, first_a, peer,
     upstream,
@@ -62,17 +63,13 @@ fn rule(name: &str, matcher: Value, actions: Value) -> Value {
     json!({ "name": name, "matchers": [matcher], "actions": actions })
 }
 
-fn any() -> Value {
-    json!({ "type": "any" })
-}
-
 /// 转发给 `upstream`，回答检查执行 `on_match`（没有响应匹配器，每份回答都算通过）
 /// Forwarding to `upstream`, the answer check running `on_match` (with no response
 /// matchers every answer passes)
 fn checked(upstream: &str, on_match: Value) -> Value {
     let mut rule = rule(
         "checked",
-        any(),
+        any_matcher(),
         json!([{ "type": "forward", "upstream": upstream }]),
     );
     rule["response_actions_on_match"] = on_match;
@@ -155,7 +152,7 @@ async fn a_static_answer_on_an_upstream_answer_is_cached_no_longer_than_that_ans
                 "after a continue",
                 json!([{ "id": "main", "rules": [
                     checked(&upstream, json!([{ "type": "continue" }])),
-                    rule("static", any(), json!([action])),
+                    rule("static", any_matcher(), json!([action])),
                 ]}]),
             ),
             (
@@ -165,7 +162,7 @@ async fn a_static_answer_on_an_upstream_answer_is_cached_no_longer_than_that_ans
                         &upstream,
                         json!([{ "type": "jump_to_pipeline", "pipeline": "static" }]),
                     )]},
-                    { "id": "static", "rules": [rule("static", any(), json!([action]))] },
+                    { "id": "static", "rules": [rule("static", any_matcher(), json!([action]))] },
                 ]),
             ),
             (
@@ -173,9 +170,9 @@ async fn a_static_answer_on_an_upstream_answer_is_cached_no_longer_than_that_ans
                 json!([
                     { "id": "main", "rules": [
                         checked(&upstream, json!([{ "type": "continue" }])),
-                        rule("jump", any(), json!([{ "type": "jump_to_pipeline", "pipeline": "static" }])),
+                        rule("jump", any_matcher(), json!([{ "type": "jump_to_pipeline", "pipeline": "static" }])),
                     ]},
-                    { "id": "static", "rules": [rule("static", any(), json!([action]))] },
+                    { "id": "static", "rules": [rule("static", any_matcher(), json!([action]))] },
                 ]),
             ),
         ];
@@ -216,7 +213,7 @@ async fn a_static_answer_after_several_checks_is_cached_by_the_least_answer() {
                     json!([{ "id": "main", "rules": [
                         checked(first, json!([{ "type": "continue" }])),
                         checked(second, json!([{ "type": "continue" }])),
-                        rule("static", any(), json!([action])),
+                        rule("static", any_matcher(), json!([action])),
                     ]}]),
                 ),
                 (
@@ -229,7 +226,7 @@ async fn a_static_answer_after_several_checks_is_cached_by_the_least_answer() {
                                 json!([{ "type": "jump_to_pipeline", "pipeline": "static" }]),
                             ),
                         ]},
-                        { "id": "static", "rules": [rule("static", any(), json!([action]))] },
+                        { "id": "static", "rules": [rule("static", any_matcher(), json!([action]))] },
                     ]),
                 ),
                 (
@@ -276,7 +273,7 @@ async fn an_answer_forwarded_after_a_check_is_cached_no_longer_than_the_checked_
                 "a rule after a continue",
                 json!([{ "id": "main", "rules": [
                     checked(&first, json!([{ "type": "continue" }])),
-                    rule("forward", any(), forward.clone()),
+                    rule("forward", any_matcher(), forward.clone()),
                 ]}]),
             ),
             (
@@ -286,7 +283,7 @@ async fn an_answer_forwarded_after_a_check_is_cached_no_longer_than_the_checked_
                         &first,
                         json!([{ "type": "jump_to_pipeline", "pipeline": "then" }]),
                     )]},
-                    { "id": "then", "rules": [rule("forward", any(), forward.clone())] },
+                    { "id": "then", "rules": [rule("forward", any_matcher(), forward.clone())] },
                 ]),
             ),
         ];
@@ -340,7 +337,7 @@ async fn an_answer_after_a_check_goes_out_with_ttls_no_longer_than_the_checked_a
             "a rule after a continue",
             json!([{ "id": "main", "rules": [
                 checked(checked_at, json!([{ "type": "continue" }])),
-                rule("forward", any(), forward.clone()),
+                rule("forward", any_matcher(), forward.clone()),
             ]}]),
             FORWARDED,
         ),
@@ -351,7 +348,7 @@ async fn an_answer_after_a_check_goes_out_with_ttls_no_longer_than_the_checked_a
                     checked_at,
                     json!([{ "type": "jump_to_pipeline", "pipeline": "then" }]),
                 )]},
-                { "id": "then", "rules": [rule("forward", any(), forward.clone())] },
+                { "id": "then", "rules": [rule("forward", any_matcher(), forward.clone())] },
             ]),
             FORWARDED,
         ),
@@ -359,7 +356,7 @@ async fn an_answer_after_a_check_goes_out_with_ttls_no_longer_than_the_checked_a
             "a static answer after a continue",
             json!([{ "id": "main", "rules": [
                 checked(checked_at, json!([{ "type": "continue" }])),
-                rule("static", any(), address.clone()),
+                rule("static", any_matcher(), address.clone()),
             ]}]),
             STATIC,
         ),
@@ -431,7 +428,7 @@ async fn an_answer_after_a_check_on_a_negative_answer_keeps_min_ttl() {
             &json!({ "min_ttl": min_ttl }),
             json!([{ "id": "main", "rules": [
                 checked(&negative, json!([{ "type": "continue" }])),
-                rule("forward", any(), json!([{ "type": "forward", "upstream": then }])),
+                rule("forward", any_matcher(), json!([{ "type": "forward", "upstream": then }])),
             ]}]),
         );
         let reply = ask(&engine, &query(), peer()).await;
@@ -487,7 +484,7 @@ async fn every_record_after_a_check_goes_out_no_longer_than_the_checked_answer()
             &json!({}),
             json!([{ "id": "main", "rules": [
                 checked(&checked_at, json!([{ "type": "continue" }])),
-                rule("forward", any(), json!([{ "type": "forward", "upstream": then }])),
+                rule("forward", any_matcher(), json!([{ "type": "forward", "upstream": then }])),
             ]}]),
         );
         let reply = ask(&engine, &query(), peer()).await;
@@ -527,7 +524,7 @@ async fn a_backup_upstreams_answer_after_a_failure_is_cached() {
     let failing = |on_miss: Value| {
         let mut rule = rule(
             "failing",
-            any(),
+            any_matcher(),
             json!([{ "type": "forward", "upstream": DEAD_UPSTREAM }]),
         );
         rule["response_actions_on_miss"] = on_miss;
@@ -543,7 +540,7 @@ async fn a_backup_upstreams_answer_after_a_failure_is_cached() {
             "a rule after a continue",
             json!([{ "id": "main", "rules": [
                 failing(json!([{ "type": "continue" }])),
-                rule("backup", any(), forward.clone()),
+                rule("backup", any_matcher(), forward.clone()),
             ]}]),
             600,
         ),
@@ -603,7 +600,7 @@ async fn a_backup_upstreams_answer_after_a_failure_reply_is_cached() {
                 "a rule after a continue",
                 json!([{ "id": "main", "rules": [
                     checked(&failing, json!([{ "type": "continue" }])),
-                    rule("backup", any(), forward.clone()),
+                    rule("backup", any_matcher(), forward.clone()),
                 ]}]),
                 600,
             ),
@@ -614,7 +611,7 @@ async fn a_backup_upstreams_answer_after_a_failure_reply_is_cached() {
                         &failing,
                         json!([{ "type": "jump_to_pipeline", "pipeline": "backup" }]),
                     )]},
-                    { "id": "backup", "rules": [rule("backup", any(), forward.clone())] },
+                    { "id": "backup", "rules": [rule("backup", any_matcher(), forward.clone())] },
                 ]),
                 600,
             ),
@@ -650,7 +647,7 @@ async fn a_fallback_after_an_upstream_failure_stays_uncached_past_a_later_check(
     let answering = answering_upstream(UPSTREAM_ANSWER, 600).await.address;
     let mut failing = rule(
         "failing",
-        any(),
+        any_matcher(),
         json!([{ "type": "forward", "upstream": DEAD_UPSTREAM }]),
     );
     failing["response_actions_on_miss"] = json!([{ "type": "continue" }]);
@@ -660,7 +657,7 @@ async fn a_fallback_after_an_upstream_failure_stays_uncached_past_a_later_check(
         json!([{ "id": "main", "rules": [
             failing,
             checked(&answering, json!([{ "type": "continue" }])),
-            rule("fallback", any(), fallback),
+            rule("fallback", any_matcher(), fallback),
         ]}]),
     );
     assert_eq!(first_a(&ask(&engine, &query(), peer()).await), Some(STATIC));
@@ -687,15 +684,15 @@ async fn a_static_answer_the_rules_give_outright_is_not_cached() {
         let paths = [
             (
                 "outright",
-                json!([{ "id": "main", "rules": [rule("static", any(), json!([action]))] }]),
+                json!([{ "id": "main", "rules": [rule("static", any_matcher(), json!([action]))] }]),
             ),
             (
                 "after a request-phase jump",
                 json!([
                     { "id": "main", "rules": [
-                        rule("jump", any(), json!([{ "type": "jump_to_pipeline", "pipeline": "static" }])),
+                        rule("jump", any_matcher(), json!([{ "type": "jump_to_pipeline", "pipeline": "static" }])),
                     ]},
-                    { "id": "static", "rules": [rule("static", any(), json!([action]))] },
+                    { "id": "static", "rules": [rule("static", any_matcher(), json!([action]))] },
                 ]),
             ),
         ];
@@ -722,7 +719,7 @@ async fn a_static_fallback_after_an_upstream_failure_is_not_cached() {
     let failing = |on_miss: Value| {
         let mut rule = rule(
             "failing",
-            any(),
+            any_matcher(),
             json!([{ "type": "forward", "upstream": DEAD_UPSTREAM }]),
         );
         rule["response_actions_on_miss"] = on_miss;
@@ -737,7 +734,7 @@ async fn a_static_fallback_after_an_upstream_failure_is_not_cached() {
             "a rule after a continue",
             json!([{ "id": "main", "rules": [
                 failing(json!([{ "type": "continue" }])),
-                rule("fallback", any(), fallback.clone()),
+                rule("fallback", any_matcher(), fallback.clone()),
             ]}]),
         ),
         (
@@ -746,7 +743,7 @@ async fn a_static_fallback_after_an_upstream_failure_is_not_cached() {
                 { "id": "main", "rules": [
                     failing(json!([{ "type": "jump_to_pipeline", "pipeline": "fallback" }]))
                 ]},
-                { "id": "fallback", "rules": [rule("fallback", any(), fallback.clone())] },
+                { "id": "fallback", "rules": [rule("fallback", any_matcher(), fallback.clone())] },
             ]),
         ),
         (
@@ -791,7 +788,7 @@ async fn a_static_answer_by_client_address_is_cached_for_the_requesters_judged_a
             ),
             rule(
                 "rest",
-                any(),
+                any_matcher(),
                 json!([{ "type": "static_ip_response", "ip": STATIC.to_string() }]),
             ),
         ]}]),

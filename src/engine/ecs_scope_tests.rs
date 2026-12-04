@@ -15,6 +15,7 @@ use hickory_proto::rr::{Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::BinDecodable;
 
 use crate::engine::Engine;
+use crate::engine::test_support::peer_of;
 use crate::engine::test_support::{
     self as support, Upstream, counting_settings, engine_from, first_a,
 };
@@ -185,13 +186,9 @@ fn reply_ecs(response: &Bytes) -> Option<(IpAddr, u8, u8)> {
     crate::ecs::extract_ecs_info(response)
 }
 
-fn peer(client: &str) -> SocketAddr {
-    format!("{client}:53000").parse().unwrap()
-}
-
 /// 整个应答 / The whole reply
 async fn reply(engine: &Engine, client: &str, subnet: Option<(&str, u8)>) -> Bytes {
-    reply_from(engine, peer(client), subnet).await
+    reply_from(engine, peer_of(client), subnet).await
 }
 
 /// 同上，来源地址照原样给出 / The same, with the source address given as it is
@@ -211,7 +208,7 @@ async fn ask_like_a_listener(
     client: &str,
     subnet: Option<(&str, u8)>,
 ) -> Option<Ipv4Addr> {
-    let reply = support::ask_fast_path_first(engine, &query(subnet), peer(client))
+    let reply = support::ask_fast_path_first(engine, &query(subnet), peer_of(client))
         .await
         .expect("a query the fast path can read");
     first_a(&reply)
@@ -226,8 +223,8 @@ async fn ask_at_once(
     let (one, two) = (query(first.1), query(second.1));
     let (one, two) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
-            engine.handle_packet(&one, peer(first.0)),
-            engine.handle_packet(&two, peer(second.0))
+            engine.handle_packet(&one, peer_of(first.0)),
+            engine.handle_packet(&two, peer_of(second.0))
         )
     })
     .await
@@ -619,7 +616,7 @@ async fn the_fast_path_hands_out_no_other_clients_subnet() {
     let up = upstream(Echo::Scope(0)).await;
     let by_peer = engine(forward_all(&up.address, from_client_ip()));
     reply(&by_peer, "198.51.100.7", None).await;
-    match by_peer.handle_packet_fast(&query(None), peer("203.0.113.9")) {
+    match by_peer.handle_packet_fast(&query(None), peer_of("203.0.113.9")) {
         Some(FastPathResponse::CacheHit { cached, .. }) => {
             assert_eq!(first_a(&cached), v4("198.51.100.0"));
             assert_eq!(reply_ecs(&cached), None);
@@ -633,7 +630,7 @@ async fn the_fast_path_hands_out_no_other_clients_subnet() {
     let passing = engine(forward_all(&plain.address, None));
     reply(&passing, "10.0.0.1", None).await;
     assert!(matches!(
-        passing.handle_packet_fast(&query(Some(("198.51.100.0", 24))), peer("10.0.0.1")),
+        passing.handle_packet_fast(&query(Some(("198.51.100.0", 24))), peer_of("10.0.0.1")),
         Some(FastPathResponse::AsyncNeeded(_))
     ));
     assert_eq!(
@@ -990,7 +987,7 @@ async fn a_client_with_ecs_is_answered_on_the_fast_path_with_its_echo() {
         { "name": "all", "matchers": [{ "type": "any" }], "actions": [forward_to(&up.address, None)] }
     ] }]));
     reply(&engine, "10.0.0.1", Some(("198.51.100.0", 24))).await;
-    match engine.handle_packet_fast(&query(Some(("198.51.7.0", 24))), peer("10.0.0.2")) {
+    match engine.handle_packet_fast(&query(Some(("198.51.7.0", 24))), peer_of("10.0.0.2")) {
         Some(FastPathResponse::Direct(reply)) => {
             assert_eq!(first_a(&reply), v4("198.51.100.0"));
             assert_eq!(reply_ecs(&reply), Some((ip("198.51.7.0"), 24, 16)));
@@ -1011,7 +1008,7 @@ async fn a_client_with_ecs_is_answered_on_the_fast_path_with_its_echo() {
             0,
         )));
     blocked.edns = Some(edns);
-    match engine.handle_packet_fast(&blocked.to_vec().unwrap(), peer("10.0.0.3")) {
+    match engine.handle_packet_fast(&blocked.to_vec().unwrap(), peer_of("10.0.0.3")) {
         Some(FastPathResponse::Direct(reply)) => {
             assert_eq!(first_a(&reply), v4("0.0.0.0"));
             assert_eq!(reply_ecs(&reply), Some((ip("203.0.113.0"), 24, 0)));
@@ -1160,8 +1157,8 @@ async fn the_echo_keeps_the_scope_of_an_answer_continued_past() {
     let (one, two) = (query(subnet), query(subnet));
     let (one, two) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
-            engine.handle_packet(&one, peer("10.0.0.1")),
-            engine.handle_packet(&two, peer("10.0.0.2"))
+            engine.handle_packet(&one, peer_of("10.0.0.1")),
+            engine.handle_packet(&two, peer_of("10.0.0.2"))
         )
     })
     .await
@@ -1405,8 +1402,8 @@ async fn the_echo_keeps_the_scope_through_a_request_jump() {
     let (one, two) = (query(subnet), query(subnet));
     let (one, two) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
-            engine.handle_packet(&one, peer("10.0.0.1")),
-            engine.handle_packet(&two, peer("10.0.0.2"))
+            engine.handle_packet(&one, peer_of("10.0.0.1")),
+            engine.handle_packet(&two, peer_of("10.0.0.2"))
         )
     })
     .await
@@ -1472,8 +1469,8 @@ async fn waiters_get_the_full_echo_after_a_response_action_forward() {
     let (one, two) = (query(subnet), query(subnet));
     let (one, two) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
-            engine.handle_packet(&one, peer("10.0.0.1")),
-            engine.handle_packet(&two, peer("10.0.0.2"))
+            engine.handle_packet(&one, peer_of("10.0.0.1")),
+            engine.handle_packet(&two, peer_of("10.0.0.2"))
         )
     })
     .await
@@ -1561,7 +1558,7 @@ async fn the_echo_is_written_when_records_follow_the_opt() {
     let plain = engine(forward_all(&last, None));
     reply(&plain, "10.0.0.1", None).await;
     assert!(matches!(
-        plain.handle_packet_fast(&query(None), peer("10.0.0.1")),
+        plain.handle_packet_fast(&query(None), peer_of("10.0.0.1")),
         Some(crate::engine::FastPathResponse::CacheHit { .. })
     ));
 }
@@ -1658,8 +1655,8 @@ async fn waiters_on_the_response_jump_path_get_the_full_echo() {
     let (one, two) = (query(subnet), query(subnet));
     let (one, two) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
-            engine.handle_packet(&one, peer("10.0.0.1")),
-            engine.handle_packet(&two, peer("10.0.0.2"))
+            engine.handle_packet(&one, peer_of("10.0.0.1")),
+            engine.handle_packet(&two, peer_of("10.0.0.2"))
         )
     })
     .await
@@ -1830,7 +1827,7 @@ async fn from_client_ip_sends_no_address_for_an_unreadable_client_ecs() {
     for client in ["198.51.100.7", "192.168.1.10"] {
         let reply = tokio::time::timeout(
             Duration::from_secs(5),
-            engine.handle_packet(&unreadable, peer(client)),
+            engine.handle_packet(&unreadable, peer_of(client)),
         )
         .await
         .expect("answer in time")
@@ -1887,7 +1884,7 @@ async fn an_improper_client_ecs_is_formerr_and_one_with_a_scope_goes() {
         let mut reply = bytes::BytesMut::new();
         let spot = engine.on_the_spot(
             &query_with_ecs_option(&data),
-            peer("198.51.100.7"),
+            peer_of("198.51.100.7"),
             &mut reply,
         );
         assert!(matches!(spot, crate::engine::OnTheSpot::Reply), "{case}");
@@ -1903,7 +1900,7 @@ async fn an_improper_client_ecs_is_formerr_and_one_with_a_scope_goes() {
         Duration::from_secs(5),
         engine.handle_packet(
             &query_with_ecs_option(&[0, 1, 24, 5, 198, 51, 100]),
-            peer("198.51.100.7"),
+            peer_of("198.51.100.7"),
         ),
     )
     .await
@@ -1934,7 +1931,7 @@ async fn a_refresh_for_an_unreadable_client_ecs_sends_no_address() {
     let ask_unreadable = || async {
         tokio::time::timeout(
             Duration::from_secs(5),
-            engine.handle_packet(&unreadable, peer("198.51.100.7")),
+            engine.handle_packet(&unreadable, peer_of("198.51.100.7")),
         )
         .await
         .expect("answer in time")
@@ -2020,7 +2017,7 @@ async fn a_query_name_pointing_forward_is_refused() {
 
     let outcome = tokio::time::timeout(
         Duration::from_secs(5),
-        engine.handle_packet(&packet, peer("198.51.100.7")),
+        engine.handle_packet(&packet, peer_of("198.51.100.7")),
     )
     .await
     .expect("answer in time");
