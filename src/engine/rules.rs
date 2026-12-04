@@ -486,7 +486,7 @@ async fn run_response_actions(
                     request.asker(),
                 )
                 .await
-                .and_then(|(raw, upstream)| {
+                .and_then(|(raw, upstream, _quick)| {
                     let msg = read_reply(&raw, &upstream)?;
                     Ok(ResponseContext { raw, msg, upstream })
                 });

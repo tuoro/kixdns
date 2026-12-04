@@ -409,7 +409,7 @@ pub async fn forward_upstream(
     transport: Transport,
     observed: Observed<'_>,
     asker: Option<std::net::IpAddr>,
-) -> anyhow::Result<(Bytes, Arc<str>)> {
+) -> anyhow::Result<(Bytes, Arc<str>, Option<crate::proto_utils::QuickResponse>)> {
     let timeout_dur = Duration::from_millis(settings.upstream_timeout_ms);
     let asking = match (asker, &engine.flow_control_state) {
         (Some(client), Some(flow)) => {
@@ -447,7 +447,7 @@ pub async fn forward_upstream(
         None => forward.await,
     };
     match forwarded {
-        Ok((reply, winner)) => Ok((guarded(reply), winner)),
+        Ok((reply, quick, winner)) => Ok((guarded(reply), winner, quick)),
         // 失败带着的失败应答也可能交到客户端手里（见 `rules::check_failure_reply`），一样把关
         // The failure reply a failure carries may reach a client too (see
         // `rules::check_failure_reply`), so it passes the same guards
@@ -470,9 +470,11 @@ pub async fn forward_upstream(
 async fn waited_for<F>(
     mut asking: crate::engine::concurrency::Asking<'_>,
     forward: std::pin::Pin<&mut F>,
-) -> anyhow::Result<anyhow::Result<(Bytes, Arc<str>)>>
+) -> anyhow::Result<anyhow::Result<(Bytes, Option<crate::proto_utils::QuickResponse>, Arc<str>)>>
 where
-    F: Future<Output = anyhow::Result<(Bytes, Arc<str>)>>,
+    F: Future<
+        Output = anyhow::Result<(Bytes, Option<crate::proto_utils::QuickResponse>, Arc<str>)>,
+    >,
 {
     let Ok(forwarded) = asking.wait(forward).await else {
         return Err(UpstreamFailure::withheld(Withheld::GaveUp));
@@ -480,7 +482,7 @@ where
     match &forwarded {
         // 只有一个上游的规则，失败应答也当作应答交回来：那不是用得上的回答 / A rule with a single
         // upstream gets a failure reply back as its answer, which is no answer of use
-        Ok((reply, _)) => asking.replied(!is_failure_reply_packet(reply)),
+        Ok((reply, _, _)) => asking.replied(!is_failure_reply_packet(reply)),
         // 几个上游都失败了，其中有回了失败应答的：上游是回了的 / Every upstream failed, one of them
         // with a failure reply: the upstreams did reply
         Err(err) if UpstreamFailure::reply_of(err).is_some() => asking.replied(false),
@@ -538,7 +540,7 @@ async fn forward_upstream_as_is(
     default_transport: Transport,
     observed: Observed<'_>,
     tcp_fallback: bool,
-) -> anyhow::Result<(Bytes, Arc<str>)> {
+) -> anyhow::Result<(Bytes, Option<crate::proto_utils::QuickResponse>, Arc<str>)> {
     let upstreams: Upstreams<'_> = upstreams.iter().map(|up| &**up).collect();
     // 剩下一个上游时，它走下面只有一个上游的那条路，和只写了这一个上游一样
     // With one upstream left it takes the single-upstream path below, as if it were the
@@ -575,10 +577,10 @@ async fn forward_upstream_as_is(
                     quick.as_ref(),
                     None,
                 );
-                if let Some(qr) = quick {
+                if let Some(qr) = &quick {
                     tracing::debug!(upstream=%up, upstream_ns = dur.as_nanos() as u64, rcode = %crate::observe::rcode_name(u16::from(qr.rcode)), "upstream call succeeded");
                 }
-                return Ok((bytes, upstream_label(via, addr)));
+                return Ok((bytes, quick, upstream_label(via, addr)));
             }
             Err(err) => {
                 let outcome = failed_outcome(&err);
@@ -699,7 +701,7 @@ async fn forward_upstream_as_is(
                             // `Attempts`)
                             tasks.abort_all();
 
-                            return Ok((bytes, up_proto));
+                            return Ok((bytes, None, up_proto));
                         };
                         report(UpstreamOutcome::Rejected, quick.as_ref(), None);
                         kept.get_or_insert((bytes, up_proto));
@@ -715,8 +717,8 @@ async fn forward_upstream_as_is(
         }
     }
 
-    if let Some(truncated) = first_truncated {
-        return Ok(truncated);
+    if let Some((bytes, proto)) = first_truncated {
+        return Ok((bytes, None, proto));
     }
     // 所有上游都失败 / All upstreams failed
     Err(UpstreamFailure::with_reply(

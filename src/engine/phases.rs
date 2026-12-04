@@ -505,7 +505,7 @@ pub(crate) async fn handle_forward_decision<'a>(
 }
 
 /// 上游的应答，和给出它的上游 / An upstream's reply, and the upstream that gave it
-type Reply = anyhow::Result<(Bytes, Arc<str>)>;
+type Reply = anyhow::Result<(Bytes, Arc<str>, Option<crate::proto_utils::QuickResponse>)>;
 
 /// [`Forwarding::weigh`] 掂量过的应答（见 [`Answer`]），或者这次转发的失败
 /// A reply [`Forwarding::weigh`] weighed (see [`Answer`]), or this forward's failure
@@ -813,7 +813,7 @@ impl<'a> Forwarding<'a> {
                 })
                 .map(Answer::Checked)
                 .ok_or(failure),
-            Ok((raw, upstream)) => self.read(raw, upstream),
+            Ok((raw, upstream, quick)) => self.read(raw, upstream, quick),
         };
         // A refresh takes a failure reply as a failed attempt before the response rules
         // see it, as forward_upstream does for a rule with several upstreams: the
@@ -859,13 +859,18 @@ impl<'a> Forwarding<'a> {
     /// [`Self::settle`]): as when the upstream gives no answer, a stale answer goes out if there
     /// is one and SERVFAIL if not, or the miss actions run, and the requests waiting on the
     /// entry this forward registered get it too
-    fn read(&self, raw: Bytes, upstream: Arc<str>) -> anyhow::Result<Answer> {
-        let quick = self
-            .decision
-            .response
-            .is_none()
-            .then(|| proto_utils::parse_response_quick(&raw))
-            .flatten();
+    fn read(
+        &self,
+        raw: Bytes,
+        upstream: Arc<str>,
+        quick: Option<proto_utils::QuickResponse>,
+    ) -> anyhow::Result<Answer> {
+        // 问上游的那一趟已经快速解析过这份应答（见 `upstream::forward_upstream`），这里不再走一遍；
+        // 有回答检查时用不上它，和以前一样不算
+        // The trip to the upstream has quick-parsed this reply already (see
+        // `upstream::forward_upstream`), so it is not walked again here; with an answer check it is
+        // of no use and, as before, not worked out
+        let quick = self.decision.response.is_none().then_some(quick).flatten();
         match quick {
             Some(qr) if proto_utils::well_formed_reply(&raw) => Ok(Answer::Plain {
                 raw,
