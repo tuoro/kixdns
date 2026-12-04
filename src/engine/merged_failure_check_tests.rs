@@ -16,6 +16,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 use crate::engine::Engine;
+use crate::engine::test_support::rcode;
 use crate::engine::test_support::{
     Throttling, Upstream, answering_rcode, answering_upstream, ask, counting_settings, engine_from,
     first_a, peer, silent_upstream, upstream,
@@ -71,10 +72,6 @@ fn query(name: &str) -> Vec<u8> {
     query.metadata.recursion_desired = true;
     query.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
     query.to_vec().unwrap()
-}
-
-fn rcode(reply: &[u8]) -> ResponseCode {
-    Message::from_vec(reply).unwrap().metadata.response_code
 }
 
 /// 只问一个上游、它回 SERVFAIL：回答检查看到 SERVFAIL，改问备用组

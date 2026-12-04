@@ -16,6 +16,7 @@ use hickory_proto::rr::{Name, RData, Record, RecordType};
 use serde_json::{Value, json};
 
 use crate::engine::Engine;
+use crate::engine::test_support::rcode;
 use crate::engine::test_support::{
     Upstream, answering_upstream, ask, counting_settings, engine_from, first_a, peer, upstream,
 };
@@ -28,10 +29,6 @@ fn query(name: &str) -> Vec<u8> {
     query.metadata.recursion_desired = true;
     query.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
     query.to_vec().unwrap()
-}
-
-fn rcode(reply: &[u8]) -> ResponseCode {
-    Message::from_vec(reply).unwrap().metadata.response_code
 }
 
 /// `failing` 置位时回 `rcode` 加一条 TTL 一天的 CNAME（解析到一半失败时带回的那种），否则回 TTL 300 的 [`ANSWER`]

@@ -19,6 +19,7 @@ use serde_json::json;
 
 use crate::config::ForwardTarget;
 use crate::engine::Engine;
+use crate::engine::test_support::rcode;
 use crate::engine::test_support::{
     self as support, Upstream, Warnings, answering_upstream, ask, counting_settings, engine_from,
     first_a,
@@ -36,10 +37,6 @@ fn query(name: &str) -> Vec<u8> {
 
 fn client(last: u8) -> SocketAddr {
     format!("198.51.100.{last}:53000").parse().unwrap()
-}
-
-fn rcode(reply: &[u8]) -> ResponseCode {
-    Message::from_vec(reply).unwrap().metadata.response_code
 }
 
 /// `dead.test` 下的名字转给 `dead`、别的转给 `good` 的引擎，上游超时 `timeout_ms`
