@@ -1547,9 +1547,10 @@ pub struct QuickResponse {
     pub min_ttl: u32,
     /// TC (Truncated) flag - 响应被截断，应使用 TCP 重试 / Response was truncated, retry with TCP
     pub truncated: bool,
-    /// 每条记录都在报文之内（RDATA 没有超出末尾）：这样的应答读不全时可以原样交出，见 `Forwarding::read`
-    /// Every record lies within the message (no RDATA runs past its end): a reply read no further
-    /// than this may still go out as it is, see `Forwarding::read`
+    /// 每条记录都读得出、都在报文之内（没有哪条 RDATA 超出末尾）：hickory 读不了的应答，只有这样的才原样交出，见
+    /// `Forwarding::read`
+    /// Every record can be read and lies within the message (no RDATA runs past its end): of the
+    /// replies hickory cannot read, only such a one goes out as it is, see `Forwarding::read`
     pub whole: bool,
 }
 
