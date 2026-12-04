@@ -488,7 +488,7 @@ pub(crate) async fn handle_forward_decision<'a>(
     decision: ForwardDecision<'a>,
     response: &mut ResponseInfo,
 ) -> anyhow::Result<ForwardResult> {
-    response.upstream = Some(Source::Upstream(Arc::clone(decision.target.upstream())));
+    response.answered_by(decision.target.upstream());
     let mut forwarding = Forwarding::new(engine, request, route, decision);
     let reply = match forwarding.fetch(response).await {
         Fetched::Joined(answer) => return Ok(ForwardResult::Success(answer)),
@@ -986,7 +986,7 @@ impl<'a> Forwarding<'a> {
         if actions.is_empty() {
             return Ok(self.cache_reply(Answer::Read(ctx), response));
         }
-        response.upstream = Some(Source::Upstream(Arc::clone(&ctx.upstream)));
+        response.answered_by(&ctx.upstream);
         self.act(actions, Some(ctx), response).await
     }
 
@@ -1010,7 +1010,7 @@ impl<'a> Forwarding<'a> {
                 (ctx.raw, ctx.upstream, rcode, ttl)
             }
         };
-        response.upstream = Some(Source::Upstream(Arc::clone(&upstream)));
+        response.answered_by(&upstream);
         let ttl = ttl_to_cache(engine, ttl, request.state.pipeline.min_ttl());
         let raw = self
             .route

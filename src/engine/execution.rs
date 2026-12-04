@@ -1186,11 +1186,11 @@ impl Engine {
                     },
                 )
             }),
-            log: ResponseLog::new(
+            log: ResponseLog::with_pipeline(
                 &head.qname,
                 head.qtype,
                 peer,
-                head.pipeline_id.clone(),
+                || head.pipeline_id.clone(),
                 start,
                 background_refresh,
             ),
@@ -1372,7 +1372,7 @@ impl Engine {
         let mut decision = match pipeline {
             Some(p) => evaluate(p, route.resume_at),
             None => {
-                let decision = Decision::default_forward(&cfg.settings);
+                let decision = Decision::default_forward(&cfg.default_forward);
                 if let Some((observer, ctx)) = request.observed {
                     report_decision(observer, ctx, &route.pipeline, None, &decision);
                 }
@@ -1452,26 +1452,19 @@ impl Engine {
                         self, request, route, rcode, &answers,
                     ));
                 }
-                Decision::Forward {
-                    target,
-                    response_phase,
-                    rule_name,
-                    rule_index,
-                    transport,
-                    ecs,
-                    allow_reuse,
-                } => {
+                Decision::Forward(forward) => {
+                    let rule_index = forward.rule_index;
                     let forwarded = phases::handle_forward_decision(
                         self,
                         request,
                         route,
                         phases::ForwardDecision {
-                            target: &target,
-                            rule_name: &rule_name,
-                            response: response_phase.as_deref(),
-                            transport,
-                            ecs: ecs.as_ref(),
-                            allow_reuse,
+                            target: &forward.target,
+                            rule_name: &forward.rule_name,
+                            response: forward.response_phase.as_deref(),
+                            transport: forward.transport,
+                            ecs: forward.ecs.as_ref(),
+                            allow_reuse: forward.allow_reuse,
                         },
                         info,
                     )
@@ -1517,7 +1510,7 @@ impl Engine {
                                 tracing::debug!(
                                     event = "forward_withheld",
                                     error = %e,
-                                    rule = %rule_name,
+                                    rule = %forward.rule_name,
                                     "flow control kept the forward from the upstream, returning SERVFAIL"
                                 );
                             }
@@ -4451,15 +4444,11 @@ mod tests {
 
         // Assert: Verify Forward action returns correct upstream and matchers
         match decision2 {
-            Decision::Forward {
-                target,
-                response_phase,
-                ..
-            } => {
+            Decision::Forward(forward) => {
                 let (response_matchers, _, _) =
-                    crate::matcher::ResponsePhase::parts(response_phase.as_deref());
+                    crate::matcher::ResponsePhase::parts(forward.response_phase.as_deref());
                 assert_eq!(
-                    target.upstream().as_ref(),
+                    forward.target.upstream().as_ref(),
                     "8.8.8.8:53",
                     "Forward should use configured upstream"
                 );
@@ -4497,8 +4486,8 @@ mod tests {
 
         // Assert: Verify Allow action forwards to default upstream
         match decision3 {
-            Decision::Forward { target, .. } => assert_eq!(
-                target.upstream().as_ref(),
+            Decision::Forward(forward) => assert_eq!(
+                forward.target.upstream().as_ref(),
                 "1.2.3.4:53",
                 "Allow should forward to default upstream"
             ),
@@ -4580,6 +4569,7 @@ mod tests {
     /// A runtime configuration with the global `settings` alone and no pipelines
     fn runtime_with_settings(settings: GlobalSettings) -> RuntimePipelineConfig {
         RuntimePipelineConfig {
+            default_forward: crate::engine::rules::Forward::default_for(&settings),
             settings,
             pipeline_select: Vec::new(),
             pipelines: Vec::new(),

@@ -360,7 +360,7 @@ async fn forward_tcp_udp_dual(
 
 /// 一个规则的上游，通常一两个，放得下时不分配内存 / A rule's upstreams, usually one or two, which
 /// take no allocation while they fit
-type Upstreams = smallvec::SmallVec<[Arc<str>; 4]>;
+type Upstreams<'a> = smallvec::SmallVec<[&'a str; 4]>;
 
 /// Forward DNS request to multiple upstreams concurrently (Happy Eyeballs / Hedged Request)
 /// 并发转发 DNS 请求到多个上游 (Happy Eyeballs / Hedged Request)
@@ -539,7 +539,7 @@ async fn forward_upstream_as_is(
     observed: Observed<'_>,
     tcp_fallback: bool,
 ) -> anyhow::Result<(Bytes, Arc<str>)> {
-    let upstreams: Upstreams = upstreams.iter().cloned().collect();
+    let upstreams: Upstreams<'_> = upstreams.iter().map(|up| &**up).collect();
     // 剩下一个上游时，它走下面只有一个上游的那条路，和只写了这一个上游一样
     // With one upstream left it takes the single-upstream path below, as if it were the
     // only one written
@@ -730,12 +730,12 @@ async fn forward_upstream_as_is(
 /// Takes the paused DoH upstreams out of a set (see `DohClient::is_paused`), reporting each
 /// to the observer. A single upstream, or a set whose every upstream is paused, keeps them
 /// all: a pause only lets the others answer, it never leaves a forward with nobody to ask.
-fn without_paused(
+fn without_paused<'a>(
     engine: &Engine,
-    upstreams: Upstreams,
+    upstreams: Upstreams<'a>,
     default_transport: Transport,
     observed: Observed<'_>,
-) -> Upstreams {
+) -> Upstreams<'a> {
     // 通常没有上游在暂停：只花一次原子读取，地址都不解析
     // Usually no upstream is paused: one atomic load, and no address is parsed
     if upstreams.len() < 2 || !engine.doh_client.any_paused() {
@@ -758,7 +758,7 @@ fn without_paused(
             if !paused {
                 return Some(up);
             }
-            let (addr, transport) = parse_upstream_addr(&up, default_transport);
+            let (addr, transport) = parse_upstream_addr(up, default_transport);
             if let Some((observer, ctx)) = observed {
                 observer.upstream_skipped(
                     ctx,
@@ -1492,8 +1492,10 @@ mod tests {
     }
 
     fn build_test_engine(enable_tcp_fallback: bool) -> Engine {
+        let settings = test_settings(enable_tcp_fallback);
         let runtime = RuntimePipelineConfig {
-            settings: test_settings(enable_tcp_fallback),
+            default_forward: crate::engine::rules::Forward::default_for(&settings),
+            settings,
             pipeline_select: Vec::new(),
             pipelines: Vec::new(),
             pipeline_id_index: FxHashMap::default(),
@@ -1519,6 +1521,7 @@ mod tests {
         };
         let engine = Engine::new(
             RuntimePipelineConfig {
+                default_forward: crate::engine::rules::Forward::default_for(&settings),
                 settings,
                 pipeline_select: Vec::new(),
                 pipelines: Vec::new(),
@@ -1958,6 +1961,7 @@ mod tests {
             };
             let engine = Engine::new(
                 RuntimePipelineConfig {
+                    default_forward: crate::engine::rules::Forward::default_for(&settings),
                     settings,
                     pipeline_select: Vec::new(),
                     pipelines: Vec::new(),

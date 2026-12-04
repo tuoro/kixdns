@@ -26,70 +26,64 @@ pub enum Decision {
         rcode: ResponseCode,
         answers: Vec<Record>,
     },
-    Forward {
-        /// 问的上游（见 `GlobalSettings::forward_target`）/ The upstreams asked (see
-        /// `GlobalSettings::forward_target`)
-        target: ForwardTarget,
-        response_phase: Option<Arc<ResponsePhase>>,
-        rule_name: Arc<str>,
-        /// 作出决策的转发规则在它的规则组里排第几（从 0 起）；没有规则作出决策、或是从不 continue 的 allow 时为 None。它
-        /// continue 以后求值从这个位置的下一条接着走（见 `Route::resume_at`），不按名字找它：名字只是标签，两条规则可以同名
-        /// The place in its pipeline (from 0) of the forwarding rule that decided; None when no
-        /// rule did, or for an allow, which never continues. Once it continues, evaluation resumes
-        /// at the place after this one (see `Route::resume_at`), not by its name: a name is a
-        /// label, and two rules may share one
-        rule_index: Option<usize>,
-        /// 没写协议前缀的上游用的传输；写了前缀（`tcp://`、`https://` 这些）的照前缀（见 `upstream::forward_upstream`）
-        /// The transport of an upstream written without a scheme; one written with a scheme
-        /// (`tcp://`, `https://` and so on) goes by it (see `upstream::forward_upstream`)
-        transport: Transport,
-        /// EDNS Client Subnet (RFC 7871) request rewriting mode / EDNS 客户端子网 (RFC 7871) 请求改写模式
-        ecs: Option<crate::config::EcsMode>,
-        allow_reuse: bool,
-    },
+    Forward(Arc<Forward>),
     Jump {
         pipeline: Arc<str>,
     },
+}
+
+#[derive(Debug)]
+pub struct Forward {
+    /// 问的上游（见 `GlobalSettings::forward_target`）/ The upstreams asked (see
+    /// `GlobalSettings::forward_target`)
+    pub target: ForwardTarget,
+    pub response_phase: Option<Arc<ResponsePhase>>,
+    pub rule_name: Arc<str>,
+    /// 作出决策的转发规则在它的规则组里排第几（从 0 起）；没有规则作出决策、或是从不 continue 的 allow 时为 None。它
+    /// continue 以后求值从这个位置的下一条接着走（见 `Route::resume_at`），不按名字找它：名字只是标签，两条规则可以同名
+    /// The place in its pipeline (from 0) of the forwarding rule that decided; None when no
+    /// rule did, or for an allow, which never continues. Once it continues, evaluation resumes
+    /// at the place after this one (see `Route::resume_at`), not by its name: a name is a
+    /// label, and two rules may share one
+    pub rule_index: Option<usize>,
+    /// 没写协议前缀的上游用的传输；写了前缀（`tcp://`、`https://` 这些）的照前缀（见 `upstream::forward_upstream`）
+    /// The transport of an upstream written without a scheme; one written with a scheme
+    /// (`tcp://`, `https://` and so on) goes by it (see `upstream::forward_upstream`)
+    pub transport: Transport,
+    /// EDNS Client Subnet (RFC 7871) request rewriting mode / EDNS 客户端子网 (RFC 7871) 请求改写模式
+    pub ecs: Option<crate::config::EcsMode>,
+    pub allow_reuse: bool,
 }
 
 /// 没有规则作出决策时，决策记在这个名字下 / The name a decision goes under when no rule makes it
 static DEFAULT_RULE_NAME: std::sync::LazyLock<Arc<str>> =
     std::sync::LazyLock::new(|| Arc::from("default"));
 
-impl Decision {
-    /// 没有规则作出决策时：用 UDP 转发给默认上游 / When no rule decides: forwarded over UDP to
-    /// the default upstream
-    pub(crate) fn default_forward(settings: &crate::config::GlobalSettings) -> Self {
-        Self::to_default_upstream(settings, Arc::clone(&DEFAULT_RULE_NAME), false)
-    }
-
-    /// 规则 `rule_name` 的 `allow`：和没有规则作出决策时一样转发给默认上游，continue 之后复用规则越过的应答（见
-    /// `Route::reused_response`）。它没有回答检查，从不 continue，所以不记规则的位置
-    /// The `allow` of rule `rule_name`: forwarded to the default upstream as when no rule
-    /// decides, reusing the answer a rule continued past after a continue (see
-    /// `Route::reused_response`). It has no answer check and never continues, so the rule's
-    /// place is not kept
-    pub(crate) fn allow(settings: &crate::config::GlobalSettings, rule_name: Arc<str>) -> Self {
-        Self::to_default_upstream(settings, rule_name, true)
-    }
-
-    /// 用 UDP 转发给默认上游，记在 `rule_name` 下；`allow_reuse` 时复用越过的应答（规则的 allow 是，没有规则作出决策时不是）
-    /// Forwarded over UDP to the default upstream, under `rule_name`; reusing the answer
-    /// continued past with `allow_reuse` (a rule's allow, not the default with no rule deciding)
-    fn to_default_upstream(
-        settings: &crate::config::GlobalSettings,
-        rule_name: Arc<str>,
-        allow_reuse: bool,
-    ) -> Self {
-        Decision::Forward {
+impl Forward {
+    /// 没有规则作出决策时的那一次转发：UDP 问默认上游，记在 [`DEFAULT_RULE_NAME`] 下，不复用越过的应答。配置加载时建一份，
+    /// 求值时只 clone 它（[`Decision::default_forward`]）
+    /// The forward of a request no rule decides for: UDP to the default upstream, under
+    /// [`DEFAULT_RULE_NAME`], reusing no answer continued past. Built once as the configuration
+    /// loads and only cloned when a decision is made (see [`Decision::default_forward`])
+    pub(crate) fn default_for(settings: &crate::config::GlobalSettings) -> Arc<Self> {
+        Arc::new(Self {
             target: settings.default_upstream.clone(),
             response_phase: None,
-            rule_name,
+            rule_name: Arc::clone(&DEFAULT_RULE_NAME),
             rule_index: None,
             transport: Transport::Udp,
             ecs: None,
-            allow_reuse,
-        }
+            allow_reuse: false,
+        })
+    }
+}
+
+impl Decision {
+    /// 没有规则作出决策时：用 `default` 那一份（见 [`Forward::default_for`]）转发给默认上游，不再每次分配
+    /// When no rule decides: forwarded to the default upstream with `default` (see
+    /// [`Forward::default_for`]), allocating nothing
+    pub(crate) fn default_forward(default: &Arc<Forward>) -> Self {
+        Decision::Forward(Arc::clone(default))
     }
 }
 

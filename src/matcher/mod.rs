@@ -244,6 +244,10 @@ pub struct RuntimePipelineConfig {
     /// up its client's MAC at its start (see `Engine::client_mac`), and a configuration without
     /// one never reads the neighbor table
     pub reads_client_mac: bool,
+    /// 没有规则作出决策时的那一次转发，加载时建好（见 [`crate::engine::rules::Forward::default_for``]）：求值只 clone 它
+    /// The forward of a request no rule decides for, built as the configuration loads (see
+    /// [`crate::engine::rules::Forward::default_for`]): evaluating only clones it
+    pub default_forward: Arc<crate::engine::rules::Forward>,
 }
 
 #[derive(Debug, Clone)]
@@ -419,10 +423,13 @@ pub struct RuntimeRule {
     /// what decisions carry; None for a rule without one, whose decisions then carry nothing.
     /// The rule used to keep its own copy of the response matchers and actions as well
     pub response_phase: Option<Arc<ResponsePhase>>,
-    /// 几个 forward 合并成的那一次转发，编译时算好；什么时候有见 `config::Rule::merged_forward` / The one
-    /// forward several forwards merge into, worked out as it compiles; when there is one, see
-    /// `config::Rule::merged_forward`
-    pub merged_forward: Option<config::MergedForward>,
+    /// 这条规则命中时的那一次转发，加载时建好（[`Forward`]）：几个 forward 合并成的那一次、回答检查、规则的位置都在里面，
+    /// 求值只 clone 它。allow 也在这里（`allow_reuse: true`、`rule_index: None`、问默认上游）
+    /// The forward this rule decides with, built as it loads (see [`Forward`]: the one forward
+    /// several forwards merge into, the answer check and the rule's place all in it), which
+    /// evaluating only clones. An allow keeps one too (`allow_reuse: true`, `rule_index: None`,
+    /// asking the default upstream)
+    pub forward: Option<Arc<crate::engine::rules::Forward>>,
 }
 
 impl RuntimeRule {
@@ -602,12 +609,50 @@ impl RuntimePipelineConfig {
                                 on_miss,
                             })
                         });
+                let name: Arc<str> = Arc::from(r.name);
+                let forward = actions.iter().find_map(|action| match action {
+                    Action::Forward {
+                        upstream,
+                        transport,
+                        ecs,
+                    } => {
+                        let (target, transport, ecs) = match &merged_forward {
+                            Some(merged) => {
+                                (&merged.target, crate::config::Transport::Udp, &merged.ecs)
+                            }
+                            None => (
+                                cfg.settings.forward_target(upstream.as_ref()),
+                                transport.unwrap_or(crate::config::Transport::Udp),
+                                ecs,
+                            ),
+                        };
+                        Some(Arc::new(crate::engine::rules::Forward {
+                            target: target.clone(),
+                            response_phase: response_phase.clone(),
+                            rule_name: name.clone(),
+                            rule_index: Some(j),
+                            transport,
+                            ecs: ecs.clone(),
+                            allow_reuse: false,
+                        }))
+                    }
+                    Action::Allow => Some(Arc::new(crate::engine::rules::Forward {
+                        target: cfg.settings.default_upstream.clone(),
+                        response_phase: None,
+                        rule_name: name.clone(),
+                        rule_index: None,
+                        transport: crate::config::Transport::Udp,
+                        ecs: None,
+                        allow_reuse: true,
+                    })),
+                    _ => None,
+                });
                 rules.push(RuntimeRule {
-                    name: Arc::from(r.name),
+                    name,
+                    forward,
                     matchers,
                     actions,
                     response_phase,
-                    merged_forward,
                 });
             }
 
@@ -696,8 +741,10 @@ impl RuntimePipelineConfig {
         let reads_client_mac = select
             .chain(rules)
             .any(|m| matches!(m, RuntimeMatcher::ClientMac { .. }));
+        let default_forward = crate::engine::rules::Forward::default_for(&cfg.settings);
         let mut runtime = Self {
             settings: cfg.settings,
+            default_forward,
             pipeline_select,
             pipelines,
             pipeline_id_index,

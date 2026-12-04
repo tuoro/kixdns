@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use smallvec::SmallVec;
 
-use crate::config::{Action, Transport};
+use crate::config::Action;
 use crate::matcher::advanced_rule::PrecomputedAction;
 use crate::matcher::{
     GeoManagers, RequestFacts, Requester, RuntimePipeline, RuntimePipelineConfig, eval_match_chain,
@@ -215,7 +215,7 @@ impl Engine {
         );
         let decided_by_rule = decided.is_some();
         let decision =
-            decided.unwrap_or_else(|| Decision::default_forward(&state.pipeline.settings));
+            decided.unwrap_or_else(|| Decision::default_forward(&state.pipeline.default_forward));
 
         if let Some((observer, ctx)) = request.observed {
             report_matched_rules(
@@ -338,10 +338,10 @@ impl Engine {
                             return Some(d);
                         }
                         Action::Allow => {
-                            return Some(Decision::allow(
-                                &state.pipeline.settings,
-                                rule.name.clone(),
-                            ));
+                            // 加载时给每条规则都建好了（见 `RuntimeRule::forward`），这里不再分配
+                            // Built for every rule as it loads (see `RuntimeRule::forward`), so nothing is
+                            // allocated here
+                            return Some(Decision::Forward(Arc::clone(rule.forward.as_ref()?)));
                         }
                         Action::Forward {
                             upstream,
@@ -357,23 +357,8 @@ impl Engine {
                             // transport written in its own address, UDP for one without a scheme; a log
                             // written before has run, as with a single forward. The merged forward used to
                             // be given before any action ran, and the log of such a rule never did
-                            let (target, transport, ecs) = match &rule.merged_forward {
-                                Some(merged) => (&merged.target, Transport::Udp, &merged.ecs),
-                                None => (
-                                    state.pipeline.settings.forward_target(upstream.as_ref()),
-                                    transport.unwrap_or(Transport::Udp),
-                                    ecs,
-                                ),
-                            };
-                            return Some(Decision::Forward {
-                                target: target.clone(),
-                                response_phase: rule.response_phase.clone(),
-                                rule_name: rule.name.clone(),
-                                rule_index: Some(idx),
-                                transport,
-                                ecs: ecs.clone(),
-                                allow_reuse: false,
-                            });
+                            let _ = (upstream, transport, ecs);
+                            return Some(Decision::Forward(Arc::clone(rule.forward.as_ref()?)));
                         }
                         Action::Log { level } => {
                             super::rules::log_match(
@@ -555,7 +540,7 @@ mod continued_rule_cache_tests {
 
     fn rule_of(decision: &Decision) -> &str {
         match decision {
-            Decision::Forward { rule_name, .. } => rule_name,
+            Decision::Forward(forward) => &forward.rule_name,
             other => panic!("expected a forward decision, got {other:?}"),
         }
     }
@@ -836,6 +821,61 @@ mod rule_cache_policy_tests {
     /// 规则和默认上游的决策共用读配置时备好的那份上游名字和拆好的列表，每次决策不再各分配一份；不写 upstream 的
     /// forward 用的是默认上游备好的那份
     /// Decisions by a rule and by the default upstream share the upstream name and split list
+    /// 决策和规则缓存项的大小：一条决策从 120 字节降到 32，缓存项从 240 降到 152
+    /// The size of a decision and a rule cache entry: a decision went from 120 bytes to 32, an
+    /// entry from 240 to 152
+    #[test]
+    fn a_decision_is_one_pointer() {
+        assert_eq!(std::mem::size_of::<Decision>(), 32);
+        assert_eq!(
+            std::mem::size_of::<crate::engine::rules::RuleCacheEntry>(),
+            152
+        );
+    }
+
+    /// 同一条规则求值两次，拿到的是同一个 `Arc<Forward>`，不新分配；没有规则命中时的默认转发、命中 allow 的规则也一样
+    /// Evaluating one rule twice gives the same `Arc<Forward>`, allocating nothing; so does the
+    /// default forward with no rule deciding, and an `allow` rule
+    #[tokio::test]
+    async fn decisions_share_one_copy_of_their_forward() {
+        let engine = engine_from(serde_json::json!({
+            "settings": { "default_upstream": "127.0.0.1:9" },
+            "pipelines": [{
+                "id": "main",
+                "rules": [
+                    {
+                        "name": "named",
+                        "matchers": [{ "type": "domain_suffix", "value": "named.example" }],
+                        "actions": [{ "type": "forward", "upstream": "127.0.0.1:10" }]
+                    },
+                    {
+                        "name": "allowed",
+                        "matchers": [{ "type": "domain_suffix", "value": "allowed.example" }],
+                        "actions": [{ "type": "allow" }]
+                    }
+                ]
+            }]
+        }));
+        let state = engine.state.load_full();
+        let pipeline = &state.pipeline.pipelines[0];
+        let context = RuleEvaluationContext::new(0, false);
+        let forward_of = |name: &str| match engine.apply_rules(
+            &state,
+            pipeline,
+            &RequestFacts::a_query(name),
+            &context,
+        ) {
+            Decision::Forward(forward) => forward,
+            _ => panic!("{name} forwards"),
+        };
+        for name in ["named.example", "allowed.example", "nothing.example"] {
+            assert!(
+                Arc::ptr_eq(&forward_of(name), &forward_of(name)),
+                "{name}: a second evaluation allocated another forward"
+            );
+        }
+    }
+
     /// made as the configuration is read, rather than allocating them each; a forward writing no
     /// upstream uses those of the default upstream
     #[tokio::test]
@@ -863,9 +903,9 @@ mod rule_cache_policy_tests {
         let target_of = |name: &str| {
             let request = RuleEvaluationContext::new(0, false);
             match engine.apply_rules(&state, pipeline, &RequestFacts::a_query(name), &request) {
-                Decision::Forward {
-                    target, rule_name, ..
-                } => (target, rule_name),
+                Decision::Forward(forward) => {
+                    (forward.target.clone(), Arc::clone(&forward.rule_name))
+                }
                 _ => panic!("every name here forwards"),
             }
         };
@@ -981,7 +1021,7 @@ mod rule_cache_policy_tests {
         let phase_of = |name: &str| {
             let request = RuleEvaluationContext::new(0, false);
             match engine.apply_rules(&state, pipeline, &RequestFacts::a_query(name), &request) {
-                Decision::Forward { response_phase, .. } => response_phase,
+                Decision::Forward(forward) => forward.response_phase.clone(),
                 _ => panic!("every name here forwards"),
             }
         };
