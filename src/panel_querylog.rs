@@ -1647,42 +1647,6 @@ impl QueryLog {
     /// [`crate::observe::EngineObserver::answered_from_cache`]). It was never tracked, so it needs no slot, record
     /// structure or table of config names, and the names are borrowed from the engine and encoded directly.
     /// Neither step waited for anything, and both have 0 for their time
-    /// 快速路径上一条记录一次记完：录不录、清缓冲、编码、记下，[`Self::answered_from_cache`] 和
-    /// [`Self::answered_by_rule`] 共用同一段，字段一字不差
-    /// One record of a fast-path request, written in one go: whether to record at all, clearing the
-    /// buffer, encoding and noting it — the same stretch [`Self::answered_from_cache`] and
-    /// [`Self::answered_by_rule`] both need, with the same fields
-    fn record_at_once<'h, 'd, N: std::ops::Deref<Target = str>>(
-        &self,
-        ctx: &RequestContext<'_>,
-        pipeline: &'h str,
-        rule: Option<&'h str>,
-        outcome: &RequestOutcome<'_>,
-        decide: impl FnOnce(Status, Option<ResponseCode>) -> (Outcome, Option<&'d str>),
-        steps: &[Step<N>],
-    ) {
-        ENCODING.with_borrow_mut(|encoding| {
-            encoding.clear();
-            encode_record(
-                &RecordHead {
-                    time_unix_ms: self.wall.unix_ms_at(ctx.started),
-                    client: ctx.client.ip().to_canonical(),
-                    transport: ctx.transport,
-                    qname: ctx.qname,
-                    qtype: ctx.qtype,
-                    pipeline: Some(pipeline),
-                    rule,
-                },
-                outcome,
-                decide,
-                steps,
-                false,
-                encoding,
-            );
-            self.push(encoding);
-        });
-    }
-
     pub(crate) fn answered_from_cache(
         &self,
         ctx: &RequestContext<'_>,
@@ -1777,6 +1741,42 @@ impl QueryLog {
             |status, rcode| (rule_outcome(status, rcode), None),
             &steps,
         );
+    }
+
+    /// 快速路径上一条记录一次记完：清缓冲、编码、记下，[`Self::answered_from_cache`] 和
+    /// [`Self::answered_by_rule`] 共用同一段，字段一字不差
+    /// One record of a fast-path request, written in one go: clearing the buffer, encoding and
+    /// noting it — the same stretch [`Self::answered_from_cache`] and
+    /// [`Self::answered_by_rule`] both need, with the same fields
+    fn record_at_once<'h, 'd, N: std::ops::Deref<Target = str>>(
+        &self,
+        ctx: &RequestContext<'_>,
+        pipeline: &'h str,
+        rule: Option<&'h str>,
+        outcome: &RequestOutcome<'_>,
+        decide: impl FnOnce(Status, Option<ResponseCode>) -> (Outcome, Option<&'d str>),
+        steps: &[Step<N>],
+    ) {
+        ENCODING.with_borrow_mut(|encoding| {
+            encoding.clear();
+            encode_record(
+                &RecordHead {
+                    time_unix_ms: self.wall.unix_ms_at(ctx.started),
+                    client: ctx.client.ip().to_canonical(),
+                    transport: ctx.transport,
+                    qname: ctx.qname,
+                    qtype: ctx.qtype,
+                    pipeline: Some(pipeline),
+                    rule,
+                },
+                outcome,
+                decide,
+                steps,
+                false,
+                encoding,
+            );
+            self.push(encoding);
+        });
     }
 
     /// 编好的记录放进交接区，序号是它的位置 / Puts an encoded record into the ring; its number is its
