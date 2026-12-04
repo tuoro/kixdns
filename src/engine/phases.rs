@@ -875,13 +875,18 @@ impl<'a> Forwarding<'a> {
             }),
             quick => match (rules::read_reply(&raw, &upstream), quick) {
                 (Ok(msg), _) => Ok(Answer::Read(ResponseContext { raw, msg, upstream })),
-                (Err(_), Some(qr)) => Ok(Answer::Plain {
+                // 记录都在报文之内、只是内容 hickory 读不了：原样交出、不缓存。RDATA 超出末尾的不算，
+                // 那样的字节谁都读不了，交给下面当成这次转发失败（见 `proto_utils::QuickResponse::whole`）
+                // Every record within the message, its content just beyond hickory: handed over as it
+                // is, not cached. One whose RDATA runs past the end does not count — bytes no parser
+                // can read — and falls through to the forward failing, as below
+                (Err(_), Some(qr)) if qr.whole => Ok(Answer::Plain {
                     raw,
                     upstream,
                     rcode: qr.rcode,
                     ttl: 0,
                 }),
-                (Err(error), None) => Err(error),
+                (Err(error), _) => Err(error),
             },
         }
     }
