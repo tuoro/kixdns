@@ -28,7 +28,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// 释放的内存按 mimalloc 默认的延迟（1 秒）归还系统，不改成释放即还。释放即还时，新名字用到的内存页多半
 /// 是刚还回去又要回来的，几乎每个查询都多一次缺页，新名字的吞吐少约一成；省下的内存实测只有约 1 MiB
 /// （空闲时、GeoSite 规则压测后、20 万条缓存压满后都是）。到期的归还在之后的分配里顺带完成，工作线程闲下来时也整理一次
-/// （见 [`allocator_tuning::collect_when_idle`]）。
+/// （见 [`allocator_tuning::collect_when_idle`]），主线程每隔几秒整理一次（见 [`allocator_tuning::collect_on_main`]）。
 ///
 /// 另外在 Linux 上只对本进程关掉透明大页，不改系统设置。用了透明大页，零碎归还过的内存再用到时，系统要把
 /// 整块 2 MiB 清零，单核上事件循环会停住（外部压测在 mimalloc 默认设置下测到 p99 上百毫秒）。不预先提交时
@@ -44,7 +44,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// taken again, so nearly every query costs one more page fault and new names lose about a tenth of
 /// their throughput; the memory it saves measured about 1 MiB (idle, after a GeoSite rule load test,
 /// and with 200,000 cached answers alike). Purges that fall due are carried out by later allocations,
-/// and a worker thread tidies up once more as it goes idle (see [`allocator_tuning::collect_when_idle`]).
+/// and a worker thread tidies up once more as it goes idle (see [`allocator_tuning::collect_when_idle`]),
+/// while the main thread tidies up its own every few seconds (see [`allocator_tuning::collect_on_main`]).
 ///
 /// On Linux transparent huge pages are also turned off for this process alone, leaving the system
 /// setting as it is. With them, memory that was returned piecemeal and is touched again makes the
@@ -112,6 +113,26 @@ mod allocator_tuning {
             // memory, and may be called at any time
             unsafe { mi_collect(false) }
         }
+    }
+
+    /// 主线程多久整理一次自己的内存（见 [`collect_on_main`]）/ How often the main thread tidies up
+    /// its own memory (see [`collect_on_main`])
+    pub(crate) const MAIN_COLLECT_EVERY: Duration = Duration::from_secs(5);
+
+    /// 主线程定时调用：整理主线程自己的内存，顺带把到期的归还做掉。启动时配置和 Geo 数据都建在主线程上，换下来的旧数据
+    /// 由别的线程释放，要等主线程整理才收回；主线程之后不再分配，从前就一直占着（VM 上 GeoSite 数据更新一次，18 MB 涨到
+    /// 29 MB 不再回落）。工作线程都闲着时没有谁停下来整理（见 [`collect_when_idle`]），到期的归还也一直没人做
+    /// Called by the main thread now and then: tidies up the main thread's own memory, carrying out
+    /// the purges that have fallen due as well. At startup the configuration and the Geo data are
+    /// built on the main thread, and the data replaced later is freed by other threads, taken back
+    /// only once the main thread tidies up; the main thread allocates nothing afterwards, so it used
+    /// to stay held (once GeoSite data was updated on the VM, 18 MB went to 29 MB, never coming
+    /// down). With every worker thread idle none parks to tidy up (see [`collect_when_idle`]), and
+    /// the purges that fall due went undone too
+    pub(crate) fn collect_on_main() {
+        // SAFETY: 只整理调用它的这个线程自己的内存，随时可以调 / Tidies up only the calling thread's own
+        // memory, and may be called at any time
+        unsafe { mi_collect(false) }
     }
 
     /// 上次在 `last`，现在是 `now`，该不该整理 / Whether to tidy up at `now`, having last done so at `last`
@@ -550,9 +571,21 @@ async fn run_dns_server(
         allocator_tuning::collect_when_idle,
     )?;
 
-    // 等待所有任务 / Wait for all tasks
-    for h in all_handles {
-        let _ = h.await;
+    // 等所有任务结束；等的同时主线程隔一阵整理一次自己的内存（见 `allocator_tuning::collect_on_main`）
+    // Wait for all tasks; meanwhile the main thread tidies up its own memory now and then (see
+    // `allocator_tuning::collect_on_main`)
+    let all = async {
+        for h in all_handles {
+            let _ = h.await;
+        }
+    };
+    tokio::pin!(all);
+    let mut tidy = tokio::time::interval(allocator_tuning::MAIN_COLLECT_EVERY);
+    loop {
+        tokio::select! {
+            () = &mut all => break,
+            _ = tidy.tick() => allocator_tuning::collect_on_main(),
+        }
     }
 
     Ok(())
