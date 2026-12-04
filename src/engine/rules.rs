@@ -32,6 +32,14 @@ pub enum Decision {
     },
 }
 
+/// 一条规则命中时、或没有规则命中时的那一次转发：问哪些上游、怎样问、回答检查做什么，以及是哪条规则。加载配置时建好（见
+/// `RuntimeRule::forward`、`RuntimePipelineConfig::default_forward`），决策只 clone 它的 Arc：每个未命中只动这一个引用
+/// 计数，不再把上游、规则名这些各 clone 一次
+/// The forward a rule decides with, or the one when no rule decides: which upstreams to ask,
+/// how, what the answer check does, and which rule it is. Built as the configuration loads (see
+/// `RuntimeRule::forward`, `RuntimePipelineConfig::default_forward`), decisions only clone its
+/// Arc: each cache miss touches this one reference count rather than cloning the upstream, the
+/// rule name and the rest one by one
 #[derive(Debug)]
 pub struct Forward {
     /// 问的上游（见 `GlobalSettings::forward_target`）/ The upstreams asked (see
@@ -61,10 +69,10 @@ static DEFAULT_RULE_NAME: std::sync::LazyLock<Arc<str>> =
 
 impl Forward {
     /// 没有规则作出决策时的那一次转发：UDP 问默认上游，记在 [`DEFAULT_RULE_NAME`] 下，不复用越过的应答。配置加载时建一份，
-    /// 求值时只 clone 它（[`Decision::default_forward`]）
+    /// 求值时只 clone 它
     /// The forward of a request no rule decides for: UDP to the default upstream, under
     /// [`DEFAULT_RULE_NAME`], reusing no answer continued past. Built once as the configuration
-    /// loads and only cloned when a decision is made (see [`Decision::default_forward`])
+    /// loads and only cloned when a decision is made
     pub(crate) fn default_for(settings: &crate::config::GlobalSettings) -> Arc<Self> {
         Arc::new(Self {
             target: settings.default_upstream.clone(),
@@ -75,15 +83,6 @@ impl Forward {
             ecs: None,
             allow_reuse: false,
         })
-    }
-}
-
-impl Decision {
-    /// 没有规则作出决策时：用 `default` 那一份（见 [`Forward::default_for`]）转发给默认上游，不再每次分配
-    /// When no rule decides: forwarded to the default upstream with `default` (see
-    /// [`Forward::default_for`]), allocating nothing
-    pub(crate) fn default_forward(default: &Arc<Forward>) -> Self {
-        Decision::Forward(Arc::clone(default))
     }
 }
 

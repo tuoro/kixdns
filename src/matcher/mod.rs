@@ -244,7 +244,7 @@ pub struct RuntimePipelineConfig {
     /// up its client's MAC at its start (see `Engine::client_mac`), and a configuration without
     /// one never reads the neighbor table
     pub reads_client_mac: bool,
-    /// 没有规则作出决策时的那一次转发，加载时建好（见 [`crate::engine::rules::Forward::default_for``]）：求值只 clone 它
+    /// 没有规则作出决策时的那一次转发，加载时建好（见 [`crate::engine::rules::Forward::default_for`]）：求值只 clone 它
     /// The forward of a request no rule decides for, built as the configuration loads (see
     /// [`crate::engine::rules::Forward::default_for`]): evaluating only clones it
     pub default_forward: Arc<crate::engine::rules::Forward>,
@@ -610,6 +610,14 @@ impl RuntimePipelineConfig {
                             })
                         });
                 let name: Arc<str> = Arc::from(r.name);
+                // 求值走到的第一个 forward 或 allow 作决定，建的就是它的那一次转发。规则写了几个 forward 时，轮到头一个就照
+                // 合并好的一起问（见 `config::Rule::merged_forward`），每个上游的传输写在它自己的地址里，没写前缀的用 UDP；
+                // 写在前面的 log 和只有一个 forward 时一样已经执行过
+                // The first forward or allow evaluation reaches decides, and its forward is the one
+                // built. With several forwards written, the first one's turn asks them all as merged
+                // (see `config::Rule::merged_forward`), each upstream's transport written in its own
+                // address, UDP for one without a scheme; a log written before has run, as with a
+                // single forward
                 let forward = actions.iter().find_map(|action| match action {
                     Action::Forward {
                         upstream,

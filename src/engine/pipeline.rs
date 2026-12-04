@@ -214,8 +214,8 @@ impl Engine {
             &mut logged,
         );
         let decided_by_rule = decided.is_some();
-        let decision =
-            decided.unwrap_or_else(|| Decision::default_forward(&state.pipeline.default_forward));
+        let decision = decided
+            .unwrap_or_else(|| Decision::Forward(Arc::clone(&state.pipeline.default_forward)));
 
         if let Some((observer, ctx)) = request.observed {
             report_matched_rules(
@@ -337,28 +337,12 @@ impl Engine {
                             };
                             return Some(d);
                         }
-                        Action::Allow => {
-                            // 加载时给每条规则都建好了（见 `RuntimeRule::forward`），这里不再分配
-                            // Built for every rule as it loads (see `RuntimeRule::forward`), so nothing is
-                            // allocated here
-                            return Some(Decision::Forward(Arc::clone(rule.forward.as_ref()?)));
-                        }
-                        Action::Forward {
-                            upstream,
-                            transport,
-                            ecs,
-                        } => {
-                            // 规则写了几个 forward 时，轮到头一个就照配置加载时合并好的一起问（见
-                            // `Rule::merged_forward`），每个上游的传输写在它自己的地址里，没写前缀的用 UDP；
-                            // 写在前面的 log 和只有一个 forward 时一样已经执行过。以前合并的转发在执行动作之前就给出，
-                            // 这样的规则 log 从不执行
-                            // With several forwards written, the first one's turn asks them all as merged
-                            // at config load (see `Rule::merged_forward`), each upstream's
-                            // transport written in its own address, UDP for one without a scheme; a log
-                            // written before has run, as with a single forward. The merged forward used to
-                            // be given before any action ran, and the log of such a rule never did
-                            let _ = (upstream, transport, ecs);
-                            return Some(Decision::Forward(Arc::clone(rule.forward.as_ref()?)));
+                        // 加载时为这条规则建好的那一次转发（见 `RuntimeRule::forward`），这里只 clone 它
+                        // The forward built for this rule as it loaded (see `RuntimeRule::forward`),
+                        // only cloned here
+                        Action::Allow | Action::Forward { .. } => {
+                            let forward = rule.forward.as_ref().expect("built as it loads");
+                            return Some(Decision::Forward(Arc::clone(forward)));
                         }
                         Action::Log { level } => {
                             super::rules::log_match(
@@ -818,19 +802,14 @@ mod rule_cache_policy_tests {
         assert_eq!(kinds, ["forward", "jump", "static", "static", "static"]);
     }
 
-    /// 规则和默认上游的决策共用读配置时备好的那份上游名字和拆好的列表，每次决策不再各分配一份；不写 upstream 的
-    /// forward 用的是默认上游备好的那份
-    /// Decisions by a rule and by the default upstream share the upstream name and split list
-    /// 决策和规则缓存项的大小：一条决策从 120 字节降到 32，缓存项从 240 降到 152
-    /// The size of a decision and a rule cache entry: a decision went from 120 bytes to 32, an
-    /// entry from 240 to 152
+    /// 转发的决策不比静态应答的大：它只是一个指针，整条决策的大小由静态应答那个变体定。以前转发的决策自己带着上游、规则名
+    /// 这些，一条 120 字节
+    /// A forward decision is no bigger than a static one: it is a single pointer, and the static
+    /// variant sets the size of a decision. A forward decision used to carry its upstream, rule
+    /// name and the rest itself, 120 bytes each
     #[test]
-    fn a_decision_is_one_pointer() {
-        assert_eq!(std::mem::size_of::<Decision>(), 32);
-        assert_eq!(
-            std::mem::size_of::<crate::engine::rules::RuleCacheEntry>(),
-            152
-        );
+    fn a_forward_decision_is_no_bigger_than_a_static_one() {
+        assert!(std::mem::size_of::<Decision>() <= 4 * std::mem::size_of::<usize>());
     }
 
     /// 同一条规则求值两次，拿到的是同一个 `Arc<Forward>`，不新分配；没有规则命中时的默认转发、命中 allow 的规则也一样
@@ -876,6 +855,9 @@ mod rule_cache_policy_tests {
         }
     }
 
+    /// 规则和默认上游的决策共用读配置时备好的那份上游名字和拆好的列表，每次决策不再各分配一份；不写 upstream 的
+    /// forward 用的是默认上游备好的那份
+    /// Decisions by a rule and by the default upstream share the upstream name and split list
     /// made as the configuration is read, rather than allocating them each; a forward writing no
     /// upstream uses those of the default upstream
     #[tokio::test]

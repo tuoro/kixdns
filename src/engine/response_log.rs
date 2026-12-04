@@ -50,12 +50,6 @@ impl ResponseInfo {
     /// 应答取自缓存的 `hit`：来源记成它的上游，规则给的本地应答记成 [`Source::Static`]
     /// The answer comes from the cached `hit`: its upstream is the source, or
     /// [`Source::Static`] for a local answer the rules gave
-    pub(crate) fn answered_by(&mut self, upstream: &Arc<str>) {
-        if self.enabled {
-            self.upstream = Some(Source::Upstream(Arc::clone(upstream)));
-        }
-    }
-
     pub(crate) fn served_from_cache(&mut self, hit: &crate::cache::CacheEntry) {
         // 日志不写时没人看这几样：上游的 Arc 在全 worker 共用，动它一次就是所有核都写的引用计数加减
         // Nobody looks at these when the record is not written: the upstream's Arc is shared by
@@ -70,6 +64,16 @@ impl ResponseInfo {
                 .map_or(Source::Static, Source::Upstream),
         );
     }
+
+    /// 应答来自上游 `upstream`：日志要写时记下它；不写时连它的引用计数都不动，理由同 [`Self::served_from_cache`]
+    /// The answer comes from the upstream `upstream`: noted when the record is written; when it
+    /// is not, not even its reference count is touched, for the reason given at
+    /// [`Self::served_from_cache`]
+    pub(crate) fn answered_by(&mut self, upstream: &Arc<str>) {
+        if self.enabled {
+            self.upstream = Some(Source::Upstream(Arc::clone(upstream)));
+        }
+    }
 }
 
 pub(crate) struct ResponseLog<'a> {
@@ -83,9 +87,11 @@ pub(crate) struct ResponseLog<'a> {
 }
 
 impl<'a> ResponseLog<'a> {
-    /// 同 [`Self::new`]，这条日志不写时不去要 Pipeline 的名字：要一次就是所有核都写的引用计数加减各一次
-    /// As [`Self::new`], not asking for the pipeline's name when this record will not be written: asking
-    /// takes the reference count every core writes up and down once
+    /// 请求 `qname` 的响应日志，记在 `pipeline` 给出的 pipeline 名字下。这条日志不写时不去要那个名字：要一次就是所有核
+    /// 都写的引用计数加减各一次
+    /// The response record of request `qname`, under the pipeline name `pipeline` gives. When this
+    /// record will not be written the name is not asked for: asking takes the reference count
+    /// every core writes up and down once
     pub fn with_pipeline(
         qname: &'a str,
         qtype: RecordType,

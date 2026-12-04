@@ -1372,7 +1372,7 @@ impl Engine {
         let mut decision = match pipeline {
             Some(p) => evaluate(p, route.resume_at),
             None => {
-                let decision = Decision::default_forward(&cfg.default_forward);
+                let decision = Decision::Forward(Arc::clone(&cfg.default_forward));
                 if let Some((observer, ctx)) = request.observed {
                     report_decision(observer, ctx, &route.pipeline, None, &decision);
                 }
