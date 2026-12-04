@@ -483,3 +483,81 @@ async fn a_reply_across_a_reload_takes_the_ttls_of_its_own_configuration() {
         }
     }
 }
+
+/// 记录的 RDATA 超出报文末尾时，这份应答谁都读不了：不原样转给客户端，算这次转发失败
+/// A record whose RDATA runs past the end of the message leaves a reply no one can read: it is
+/// not handed to the client as it is, and the forward counts as failed
+#[tokio::test]
+async fn a_reply_cut_inside_a_record_is_a_failed_forward() {
+    let up = upstream(|query| {
+        let mut cut = answer(query);
+        let end = cut.len();
+        // A 记录的 RDATA 是最后四字节，把它的 RDLENGTH 改成 40 / The A record's RDATA is the last
+        // four bytes; its RDLENGTH is set to 40
+        assert_eq!(&cut[end - 4..], &[192, 0, 2, 1]);
+        cut[end - 6..end - 4].copy_from_slice(&40u16.to_be_bytes());
+        vec![(Duration::ZERO, cut)]
+    })
+    .await;
+    let engine = engine(&[&up.address]);
+    let reply = ask(&engine, "example.com.", RecordType::A).await;
+    assert_eq!(read(&reply).0, ResponseCode::ServFail);
+}
+
+/// 记录都在报文之内、只是内容 hickory 读不了：照旧原样交出（不缓存），客户端拿到的字节一字不差
+/// Every record within the message and only its content beyond hickory: handed over as it is, not
+/// cached, the bytes the client gets being the upstream's own
+#[tokio::test]
+async fn a_reply_no_parser_reads_but_laid_out_whole_is_handed_over_as_it_is() {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = std::sync::Arc::clone(&seen);
+    let up = upstream(move |query| {
+        let mut odd = answer(query);
+        let end = odd.len();
+        // 类型改成 RRSIG（46），RDATA 仍是那四字节：边界在报文之内，内容不是一条 RRSIG
+        // The type becomes RRSIG (46) with the same four bytes of RDATA: within the message as it
+        // is, but not a RRSIG inside
+        odd[end - 14..end - 12].copy_from_slice(&46u16.to_be_bytes());
+        *recorded.lock().unwrap() = odd.clone();
+        vec![(Duration::ZERO, odd)]
+    })
+    .await;
+    let engine = engine(&[&up.address]);
+    let reply = ask(&engine, "example.com.", RecordType::A).await;
+    let handed_out = seen.lock().unwrap().clone();
+    // 事务 ID 换成客户端那个（见 `proto_utils::reply_as_asked`），别的字节一字不差
+    // The transaction ID becomes the client's (see `proto_utils::reply_as_asked`); every other
+    // byte is the upstream's own
+    assert_eq!(reply.len(), handed_out.len());
+    assert_eq!(&reply[2..], &handed_out[2..], "the rest went out unchanged");
+}
+
+/// SOA 的 RDATA 超出报文末尾时同样算失败：结构坏掉的不能原样转给客户端
+/// An SOA whose RDATA runs past the end counts as failed too: a reply whose structure is broken is
+/// not handed over
+#[tokio::test]
+async fn a_reply_cut_inside_its_soa_is_a_failed_forward() {
+    let up = upstream(|query| {
+        let mut cut = reply_to(query, ResponseCode::NoError, Vec::new())
+            .to_vec()
+            .unwrap();
+        // 一条 Authority 段里的 SOA，RDATA 写成一个字节 / One SOA in the Authority section, its
+        // RDATA written as a single byte
+        let name = [0u8; 1];
+        let mut record = Vec::new();
+        record.extend_from_slice(&name);
+        record.extend_from_slice(&6u16.to_be_bytes());
+        record.extend_from_slice(&1u16.to_be_bytes());
+        record.extend_from_slice(&300u32.to_be_bytes());
+        record.extend_from_slice(&1u16.to_be_bytes());
+        record.push(0);
+        cut[3] = (cut[3] & !0x0F) | 0x03; // NXDOMAIN / NXDOMAIN
+        cut[9..11].copy_from_slice(&1u16.to_be_bytes()); // authority count / 1 条 Authority
+        cut.extend_from_slice(&record);
+        vec![(Duration::ZERO, cut)]
+    })
+    .await;
+    let engine = engine(&[&up.address]);
+    let reply = ask(&engine, "example.com.", RecordType::A).await;
+    assert_eq!(read(&reply).0, ResponseCode::ServFail);
+}

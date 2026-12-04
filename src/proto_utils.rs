@@ -1547,6 +1547,11 @@ pub struct QuickResponse {
     pub min_ttl: u32,
     /// TC (Truncated) flag - 响应被截断，应使用 TCP 重试 / Response was truncated, retry with TCP
     pub truncated: bool,
+    /// 每条记录都读得出、都在报文之内（没有哪条 RDATA 超出末尾）：hickory 读不了的应答，只有这样的才原样交出，见
+    /// `Forwarding::read`
+    /// Every record can be read and lies within the message (no RDATA runs past its end): of the
+    /// replies hickory cannot read, only such a one goes out as it is, see `Forwarding::read`
+    pub whole: bool,
 }
 
 /// SOA 记录 `soa` 给的否定缓存 TTL：min(SOA 的 MINIMUM, 这条记录的 TTL)（RFC 2308 第 5 节）；RDATA 读不出时为 None
@@ -1730,6 +1735,10 @@ pub fn parse_response_quick(packet: &[u8]) -> Option<QuickResponse> {
             rcode: hickory_proto::op::ResponseCode::from(0, packet[3] & 0x0F),
             min_ttl: 0,
             truncated,
+            // 问题段都读不出，记录的边界无从谈起：不当作「都在报文之内」
+            // The questions cannot be read, so where the records end is unknown: not taken as
+            // "every record within the message"
+            whole: false,
         });
     };
     // 问的类型：第一个问题的 / The type asked: the first question's
@@ -1795,6 +1804,7 @@ pub fn parse_response_quick(packet: &[u8]) -> Option<QuickResponse> {
         rcode,
         min_ttl,
         truncated,
+        whole,
     })
 }
 
