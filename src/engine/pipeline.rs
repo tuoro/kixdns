@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use smallvec::SmallVec;
 
-use crate::config::{Action, Transport};
+use crate::config::Action;
 use crate::matcher::advanced_rule::PrecomputedAction;
 use crate::matcher::{
     GeoManagers, RequestFacts, Requester, RuntimePipeline, RuntimePipelineConfig, eval_match_chain,
@@ -214,8 +214,8 @@ impl Engine {
             &mut logged,
         );
         let decided_by_rule = decided.is_some();
-        let decision =
-            decided.unwrap_or_else(|| Decision::default_forward(&state.pipeline.settings));
+        let decision = decided
+            .unwrap_or_else(|| Decision::Forward(Arc::clone(&state.pipeline.default_forward)));
 
         if let Some((observer, ctx)) = request.observed {
             report_matched_rules(
@@ -337,43 +337,12 @@ impl Engine {
                             };
                             return Some(d);
                         }
-                        Action::Allow => {
-                            return Some(Decision::allow(
-                                &state.pipeline.settings,
-                                rule.name.clone(),
-                            ));
-                        }
-                        Action::Forward {
-                            upstream,
-                            transport,
-                            ecs,
-                        } => {
-                            // 规则写了几个 forward 时，轮到头一个就照配置加载时合并好的一起问（见
-                            // `Rule::merged_forward`），每个上游的传输写在它自己的地址里，没写前缀的用 UDP；
-                            // 写在前面的 log 和只有一个 forward 时一样已经执行过。以前合并的转发在执行动作之前就给出，
-                            // 这样的规则 log 从不执行
-                            // With several forwards written, the first one's turn asks them all as merged
-                            // at config load (see `Rule::merged_forward`), each upstream's
-                            // transport written in its own address, UDP for one without a scheme; a log
-                            // written before has run, as with a single forward. The merged forward used to
-                            // be given before any action ran, and the log of such a rule never did
-                            let (target, transport, ecs) = match &rule.merged_forward {
-                                Some(merged) => (&merged.target, Transport::Udp, &merged.ecs),
-                                None => (
-                                    state.pipeline.settings.forward_target(upstream.as_ref()),
-                                    transport.unwrap_or(Transport::Udp),
-                                    ecs,
-                                ),
-                            };
-                            return Some(Decision::Forward {
-                                target: target.clone(),
-                                response_phase: rule.response_phase.clone(),
-                                rule_name: rule.name.clone(),
-                                rule_index: Some(idx),
-                                transport,
-                                ecs: ecs.clone(),
-                                allow_reuse: false,
-                            });
+                        // 加载时为这条规则建好的那一次转发（见 `RuntimeRule::forward`），这里只 clone 它
+                        // The forward built for this rule as it loaded (see `RuntimeRule::forward`),
+                        // only cloned here
+                        Action::Allow | Action::Forward { .. } => {
+                            let forward = rule.forward.as_ref().expect("built as it loads");
+                            return Some(Decision::Forward(Arc::clone(forward)));
                         }
                         Action::Log { level } => {
                             super::rules::log_match(
@@ -555,7 +524,7 @@ mod continued_rule_cache_tests {
 
     fn rule_of(decision: &Decision) -> &str {
         match decision {
-            Decision::Forward { rule_name, .. } => rule_name,
+            Decision::Forward(forward) => &forward.rule_name,
             other => panic!("expected a forward decision, got {other:?}"),
         }
     }
@@ -833,6 +802,59 @@ mod rule_cache_policy_tests {
         assert_eq!(kinds, ["forward", "jump", "static", "static", "static"]);
     }
 
+    /// 转发的决策不比静态应答的大：它只是一个指针，整条决策的大小由静态应答那个变体定。以前转发的决策自己带着上游、规则名
+    /// 这些，一条 120 字节
+    /// A forward decision is no bigger than a static one: it is a single pointer, and the static
+    /// variant sets the size of a decision. A forward decision used to carry its upstream, rule
+    /// name and the rest itself, 120 bytes each
+    #[test]
+    fn a_forward_decision_is_no_bigger_than_a_static_one() {
+        assert!(std::mem::size_of::<Decision>() <= 4 * std::mem::size_of::<usize>());
+    }
+
+    /// 同一条规则求值两次，拿到的是同一个 `Arc<Forward>`，不新分配；没有规则命中时的默认转发、命中 allow 的规则也一样
+    /// Evaluating one rule twice gives the same `Arc<Forward>`, allocating nothing; so does the
+    /// default forward with no rule deciding, and an `allow` rule
+    #[tokio::test]
+    async fn decisions_share_one_copy_of_their_forward() {
+        let engine = engine_from(serde_json::json!({
+            "settings": { "default_upstream": "127.0.0.1:9" },
+            "pipelines": [{
+                "id": "main",
+                "rules": [
+                    {
+                        "name": "named",
+                        "matchers": [{ "type": "domain_suffix", "value": "named.example" }],
+                        "actions": [{ "type": "forward", "upstream": "127.0.0.1:10" }]
+                    },
+                    {
+                        "name": "allowed",
+                        "matchers": [{ "type": "domain_suffix", "value": "allowed.example" }],
+                        "actions": [{ "type": "allow" }]
+                    }
+                ]
+            }]
+        }));
+        let state = engine.state.load_full();
+        let pipeline = &state.pipeline.pipelines[0];
+        let context = RuleEvaluationContext::new(0, false);
+        let forward_of = |name: &str| match engine.apply_rules(
+            &state,
+            pipeline,
+            &RequestFacts::a_query(name),
+            &context,
+        ) {
+            Decision::Forward(forward) => forward,
+            _ => panic!("{name} forwards"),
+        };
+        for name in ["named.example", "allowed.example", "nothing.example"] {
+            assert!(
+                Arc::ptr_eq(&forward_of(name), &forward_of(name)),
+                "{name}: a second evaluation allocated another forward"
+            );
+        }
+    }
+
     /// 规则和默认上游的决策共用读配置时备好的那份上游名字和拆好的列表，每次决策不再各分配一份；不写 upstream 的
     /// forward 用的是默认上游备好的那份
     /// Decisions by a rule and by the default upstream share the upstream name and split list
@@ -863,9 +885,9 @@ mod rule_cache_policy_tests {
         let target_of = |name: &str| {
             let request = RuleEvaluationContext::new(0, false);
             match engine.apply_rules(&state, pipeline, &RequestFacts::a_query(name), &request) {
-                Decision::Forward {
-                    target, rule_name, ..
-                } => (target, rule_name),
+                Decision::Forward(forward) => {
+                    (forward.target.clone(), Arc::clone(&forward.rule_name))
+                }
                 _ => panic!("every name here forwards"),
             }
         };
@@ -981,7 +1003,7 @@ mod rule_cache_policy_tests {
         let phase_of = |name: &str| {
             let request = RuleEvaluationContext::new(0, false);
             match engine.apply_rules(&state, pipeline, &RequestFacts::a_query(name), &request) {
-                Decision::Forward { response_phase, .. } => response_phase,
+                Decision::Forward(forward) => forward.response_phase.clone(),
                 _ => panic!("every name here forwards"),
             }
         };

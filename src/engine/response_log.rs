@@ -64,6 +64,16 @@ impl ResponseInfo {
                 .map_or(Source::Static, Source::Upstream),
         );
     }
+
+    /// 应答来自上游 `upstream`：日志要写时记下它；不写时连它的引用计数都不动，理由同 [`Self::served_from_cache`]
+    /// The answer comes from the upstream `upstream`: noted when the record is written; when it
+    /// is not, not even its reference count is touched, for the reason given at
+    /// [`Self::served_from_cache`]
+    pub(crate) fn answered_by(&mut self, upstream: &Arc<str>) {
+        if self.enabled {
+            self.upstream = Some(Source::Upstream(Arc::clone(upstream)));
+        }
+    }
 }
 
 pub(crate) struct ResponseLog<'a> {
@@ -77,20 +87,11 @@ pub(crate) struct ResponseLog<'a> {
 }
 
 impl<'a> ResponseLog<'a> {
-    pub fn new(
-        qname: &'a str,
-        qtype: RecordType,
-        peer: SocketAddr,
-        pipeline: Arc<str>,
-        start: Instant,
-        background: bool,
-    ) -> Self {
-        Self::with_pipeline(qname, qtype, peer, || pipeline, start, background)
-    }
-
-    /// 同 [`Self::new`]，这条日志不写时不去要 Pipeline 的名字：要一次就是所有核都写的引用计数加减各一次
-    /// As [`Self::new`], not asking for the pipeline's name when this record will not be written: asking
-    /// takes the reference count every core writes up and down once
+    /// 请求 `qname` 的响应日志，记在 `pipeline` 给出的 pipeline 名字下。这条日志不写时不去要那个名字：要一次就是所有核
+    /// 都写的引用计数加减各一次
+    /// The response record of request `qname`, under the pipeline name `pipeline` gives. When this
+    /// record will not be written the name is not asked for: asking takes the reference count
+    /// every core writes up and down once
     pub fn with_pipeline(
         qname: &'a str,
         qtype: RecordType,
@@ -193,6 +194,29 @@ mod tests {
         assert_eq!(Arc::strong_count(&upstream), before);
         assert!(!info.cache_hit);
         assert!(info.upstream.is_none());
+    }
+
+    /// 日志没开时，答上的那一次不改上游的引用计数；日志要写时才记下来源的那个上游
+    /// With the record not written, an answered forward leaves the upstream's reference count
+    /// alone; a record that is written notes where it came from
+    #[test]
+    fn an_answer_leaves_the_upstream_alone_when_the_record_is_not_written() {
+        let upstream: Arc<str> = Arc::from("1.1.1.1:53");
+        let mut info = ResponseInfo::default();
+        let before = Arc::strong_count(&upstream);
+        info.answered_by(&upstream);
+        assert_eq!(Arc::strong_count(&upstream), before);
+        assert!(info.upstream.is_none());
+
+        let mut written = ResponseInfo {
+            enabled: true,
+            ..Default::default()
+        };
+        written.answered_by(&upstream);
+        match &written.upstream {
+            Some(Source::Upstream(name)) => assert_eq!(&**name, "1.1.1.1:53"),
+            _ => panic!("the record does not name the answering upstream"),
+        }
     }
 
     /// 日志要写时，缓存命中记下来源的那个上游

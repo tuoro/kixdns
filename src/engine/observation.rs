@@ -105,11 +105,9 @@ pub(crate) fn decision_detail(decision: &Decision) -> DecisionDetail<'_> {
             rcode: *rcode,
             answers: answers.len(),
         },
-        Decision::Forward {
-            target, transport, ..
-        } => DecisionDetail::Forward {
-            upstream: target.upstream(),
-            transport: reported_transport(target, *transport),
+        Decision::Forward(forward) => DecisionDetail::Forward {
+            upstream: forward.target.upstream(),
+            transport: reported_transport(&forward.target, forward.transport),
         },
         Decision::Jump { pipeline } => DecisionDetail::Jump { pipeline },
     }

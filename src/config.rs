@@ -2809,10 +2809,7 @@ mod merged_forward_tests {
         .expect("parse config");
         let runtime = crate::matcher::RuntimePipelineConfig::from_config(config).expect("compiles");
         let rule = &runtime.pipelines[0].rules[0];
-        let merged = rule
-            .merged_forward
-            .as_ref()
-            .expect("several forwards merge");
+        let merged = rule.forward.as_ref().expect("several forwards merge");
         assert_eq!(merged.target.upstreams().len(), 3);
         assert!(matches!(
             &rule.actions[0],
@@ -2842,7 +2839,7 @@ mod merged_forward_tests {
         .expect("parse config");
         let runtime = crate::matcher::RuntimePipelineConfig::from_config(config).expect("compiles");
         let merged = runtime.pipelines[0].rules[0]
-            .merged_forward
+            .forward
             .as_ref()
             .expect("several forwards merge");
         let mut list: Vec<&str> = merged
