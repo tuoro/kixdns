@@ -80,7 +80,7 @@ sha2 = "0.11"
 # 也读本机网卡上的 IPv6 地址，认出和内核在同一个网段上的主机 / It also reads this machine's IPv6 addresses to tell the hosts on its own network
 # 文件监视按卷序列号和文件 ID 认目录 / The file watch tells directories apart by volume serial number and file ID
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
@@ -94,7 +94,7 @@ windows-sys = { version = "0.61", features = [
 
 # 测试里建一个带内存上限的作业对象 / The tests create a job object with a memory limit
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Security"] }
+windows-sys = { version = "0.101", features = ["Win32_Security"] }
 
 [dev-dependencies]
 ctor = "1"
