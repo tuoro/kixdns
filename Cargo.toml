@@ -39,15 +39,24 @@ maxminddb = "0.33"
 maxminddb-writer = "0.1"
 futures = "0.3"
 parking_lot = "0.13"
-# DoH 客户端把自己的 TLS 设置交给 reqwest（见 src/engine/transport/doh.rs），加密实现是 main 装的进程默认（ring）
+# DoH 客户端把自己的 TLS 设置交给 reqwest（见 src/engine/transport/doh.rs），加密实现是 main 装的进程默认（aws-lc-rs）
 # The DoH client hands reqwest its own TLS settings (see src/engine/transport/doh.rs), the crypto
-# provider being the process default main installs (ring)
+# provider being the process default main installs (aws-lc-rs)
 reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls-no-provider"] }
 tokio-rustls = "0.26"
-rustls = { version = "0.23", features = ["ring"] }
+# TLS 全用 aws-lc-rs，quinn 也是：它有后量子的 X25519MLKEM768，对方支持时默认就用它；ring 没有，rustls 0.23.48 起已标弃用
+# All TLS goes through aws-lc-rs, quinn's too: it has the post-quantum X25519MLKEM768, used by default
+# where the other side offers it; ring has none and is deprecated since rustls 0.23.48
+rustls = { version = "0.23", features = ["aws_lc_rs"] }
 webpki-roots = "1"
 url = "2"
-quinn = { version = "0.11", features = ["runtime-tokio", "rustls"] }
+quinn = { version = "0.11", default-features = false, features = [
+    "log",
+    "platform-verifier",
+    "runtime-tokio",
+    "bloom",
+    "rustls-aws-lc-rs",
+] }
 
 # DoH inbound server (RFC 8484)
 hyper = { version = "1", features = ["server", "client", "http1", "http2"] }

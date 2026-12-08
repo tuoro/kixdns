@@ -2579,7 +2579,7 @@ async fn run_trial(input: TrialInput) -> (StatusCode, serde_json::Value) {
     // 与 `kixdns run` 一样先装 rustls 的加密后端：子进程不走 run，不装的话第一个 DoH/DoT 上游就会 panic
     // Install rustls' crypto provider as `kixdns run` does: the child never goes through run, and
     // without it the first DoH/DoT upstream panics
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let raw = request.config.to_string();
     let built = crate::config::parse_config(&raw).and_then(|mut config| {
         config.settings.cache_background_refresh = false;
