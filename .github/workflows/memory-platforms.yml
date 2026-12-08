@@ -30,7 +30,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # 和 Build 里的 Windows 构建同一套工具链 / The same toolchain as Build's Windows build
       - name: Install MSYS2 x86_64 toolchain
@@ -57,7 +57,7 @@ jobs:
         release: ["14", "15"]
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Read this machine's memory in a FreeBSD VM
         uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
