@@ -420,7 +420,7 @@ async fn run_dns_server(
     // 安装 rustls 的默认 CryptoProvider
     // This is required for rustls 0.23+ when multiple crypto backends are available
     // 当有多个加密后端可用时，rustls 0.23+ 需要此调用
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("failed to install rustls crypto provider"))?;
 

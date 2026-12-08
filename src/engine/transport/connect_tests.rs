@@ -251,3 +251,67 @@ async fn attempts_still_connecting_at_the_deadline_are_named() {
         )
     );
 }
+
+/// 上游的 TLS 客户端（内核装的那个 provider）和 aws-lc 的服务端握手，协商出后量子组
+/// The upstream's TLS client (the provider the kernel installs) shakes hands with an aws-lc
+/// server and settles on the post-quantum group
+#[tokio::test]
+async fn the_upstream_tls_negotiates_a_post_quantum_group() {
+    let (server, client) =
+        crate::engine::transport::test_support::self_signed_tls(&["upstream.test"], &[]);
+    let negotiated = negotiate(server, client).await;
+    assert_eq!(
+        negotiated.name(),
+        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768.name(),
+        "the hybrid group is the one preferred"
+    );
+}
+
+/// 服务端只给 X25519 时照样连得上，协商出 X25519
+/// With the server offering X25519 alone the client still connects, settling on X25519
+#[tokio::test]
+async fn the_upstream_tls_connects_to_a_server_offering_x25519_alone() {
+    let (server, client) = crate::engine::transport::test_support::self_signed_tls_with(
+        &["upstream.test"],
+        &[],
+        Some(vec![rustls::crypto::aws_lc_rs::kx_group::X25519]),
+    );
+    let negotiated = negotiate(server, client).await;
+    assert_eq!(
+        negotiated.name(),
+        rustls::crypto::aws_lc_rs::kx_group::X25519.name(),
+        "the only group the server offers"
+    );
+}
+
+/// 一次握手，交出协商出来的组 / One handshake, giving the group it settled on
+async fn negotiate(
+    server: rustls::ServerConfig,
+    client: rustls::ClientConfig,
+) -> &'static dyn rustls::crypto::SupportedKxGroup {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("address");
+    let serving = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.expect("accept");
+        let mut tls = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server))
+            .accept(socket)
+            .await
+            .expect("server handshake");
+        let _ = tls.shutdown().await;
+    });
+    let stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client))
+        .connect("upstream.test".try_into().expect("server name"), stream)
+        .await
+        .expect("client handshake");
+    let group = tls
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .expect("a group");
+    let _ = serving.await;
+    group
+}

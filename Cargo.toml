@@ -44,10 +44,16 @@ parking_lot = "0.13"
 # provider being the process default main installs (ring)
 reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls-no-provider"] }
 tokio-rustls = "0.26"
-rustls = { version = "0.23", features = ["ring"] }
+rustls = { version = "0.23", features = ["aws_lc_rs"] }
 webpki-roots = "1"
 url = "2"
-quinn = { version = "0.11", features = ["runtime-tokio", "rustls"] }
+quinn = { version = "0.11", default-features = false, features = [
+    "log",
+    "platform-verifier",
+    "runtime-tokio",
+    "bloom",
+    "rustls-aws-lc-rs",
+] }
 
 # DoH inbound server (RFC 8484)
 hyper = { version = "1", features = ["server", "client", "http1", "http2"] }

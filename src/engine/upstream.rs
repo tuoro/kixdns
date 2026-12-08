@@ -1255,7 +1255,7 @@ mod tests {
     use hickory_proto::op::{Message, MessageType, OpCode, Query};
     use hickory_proto::rr::{Name, RecordType};
     use rustc_hash::FxHashMap;
-    use rustls::crypto::ring;
+    use rustls::crypto::aws_lc_rs;
     use std::str::FromStr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1718,7 +1718,7 @@ mod tests {
     /// used to fail, every large answer becoming a SERVFAIL
     #[tokio::test]
     async fn a_truncated_answer_is_kept_when_tcp_cannot_fetch_the_full_one() {
-        let _ = ring::default_provider().install_default();
+        let _ = aws_lc_rs::default_provider().install_default();
         let (udp_socket, tcp_listener, upstream_addr) = bind_udp_and_tcp_on_one_port().await;
         // 这个端口上的 TCP 没人听 / Nobody listens over TCP on this port
         drop(tcp_listener);
@@ -1749,7 +1749,7 @@ mod tests {
 
     #[tokio::test]
     async fn udp_truncated_response_does_not_fallback_to_tcp_when_disallowed() {
-        let _ = ring::default_provider().install_default();
+        let _ = aws_lc_rs::default_provider().install_default();
 
         let (udp_socket, tcp_listener, upstream_addr) = bind_udp_and_tcp_on_one_port().await;
 
@@ -1890,7 +1890,7 @@ mod tests {
     /// it answers first in full, and UDP's when TCP cannot connect
     #[tokio::test]
     async fn a_dual_send_names_the_leg_that_carried_the_answer() {
-        let _ = ring::default_provider().install_default();
+        let _ = aws_lc_rs::default_provider().install_default();
         let cases = [
             (
                 DualLeg::Truncated,
@@ -1951,7 +1951,7 @@ mod tests {
     /// the upstream takes as well
     #[tokio::test]
     async fn a_udp_upstream_that_does_not_answer_is_asked_over_tcp() {
-        let _ = ring::default_provider().install_default();
+        let _ = aws_lc_rs::default_provider().install_default();
         // （开没开 TCP 重试，调用方让不让 UDP 失败时试 TCP）/ (whether the TCP retry is on,
         // whether the caller lets a UDP failure try TCP)
         for (enabled, on_failure) in [(true, true), (true, false), (false, true)] {
@@ -2031,7 +2031,7 @@ mod tests {
     /// given up, and the UDP leg still sent again past a third of the timeout
     #[tokio::test]
     async fn giving_up_a_dual_send_stops_its_legs() {
-        let _ = ring::default_provider().install_default();
+        let _ = aws_lc_rs::default_provider().install_default();
         let (udp_socket, tcp_listener, addr) = bind_udp_and_tcp_on_one_port().await;
         // TCP 连不上，UDP 收下不回，只数收到几个 / TCP refuses, UDP takes queries without
         // answering and only counts them

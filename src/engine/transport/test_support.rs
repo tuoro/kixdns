@@ -64,6 +64,17 @@ pub(super) fn self_signed_tls(
     names: &[&str],
     alpn: &[&[u8]],
 ) -> (rustls::ServerConfig, ClientConfig) {
+    self_signed_tls_with(names, alpn, None)
+}
+
+/// [`self_signed_tls`]，服务端只提供 `kx` 里的组；None 时用 provider 默认的（首位是后量子的混合组）
+/// [`self_signed_tls`] with the server offering the groups of `kx` alone; None for the provider's
+/// defaults (the post-quantum hybrid first)
+pub(super) fn self_signed_tls_with(
+    names: &[&str],
+    alpn: &[&[u8]],
+    kx: Option<Vec<&'static dyn rustls::crypto::SupportedKxGroup>>,
+) -> (rustls::ServerConfig, ClientConfig) {
     use rcgen::{CertificateParams, KeyPair};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
@@ -75,10 +86,26 @@ pub(super) fn self_signed_tls(
         .expect("self-signed certificate");
     let cert_der: CertificateDer<'static> = cert.der().clone();
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
-    let mut server = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der.clone()], key_der)
-        .expect("server config");
+    let build = |builder: rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier>| {
+        builder
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .expect("server config")
+    };
+    let mut server = match kx {
+        None => build(rustls::ServerConfig::builder()),
+        Some(kx) => {
+            let provider = rustls::crypto::CryptoProvider {
+                kx_groups: kx,
+                ..rustls::crypto::aws_lc_rs::default_provider()
+            };
+            build(
+                rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(provider))
+                    .with_safe_default_protocol_versions()
+                    .expect("protocol versions"),
+            )
+        }
+    };
     server.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
 
     let mut roots = RootCertStore::empty();

@@ -1810,3 +1810,21 @@ async fn a_pool_size_of_zero_gives_one_client() {
         .expect("the first query builds the pool");
     assert_eq!(pool.clients.len(), 1);
 }
+
+/// DoQ 上游用内核装的那个 provider 握手，连得上并答得出来
+/// A DoQ upstream shakes hands with the provider the kernel installs, connects, and answers
+#[tokio::test]
+async fn a_doq_upstream_connects_with_the_post_quantum_provider() {
+    let (server, client) = self_signed_tls(&["localhost"], &[b"doq"]);
+    let answer = |_: usize, _: &str| DoqReply::Answer(Duration::ZERO);
+    let upstream = spawn_doq_upstream(server, Duration::ZERO, answer).await;
+    let reply = doq_test_client(
+        format!("127.0.0.1:{}?sni=localhost", upstream.port()),
+        client,
+        false,
+    )
+    .send(&udp_test_query("quantum.example"), Duration::from_secs(2))
+    .await
+    .expect("the DoQ upstream answers");
+    assert!(!reply.is_empty(), "an answer came back");
+}
