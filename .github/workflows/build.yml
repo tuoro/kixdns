@@ -85,7 +85,7 @@ jobs:
 
       - name: Upload to Release
         if: github.event_name == 'release'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist/kixdns-windows-${{ matrix.arch }}.exe
 
@@ -160,7 +160,7 @@ jobs:
 
       - name: Upload to Release
         if: github.event_name == 'release'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist/kixdns-linux-${{ matrix.arch }}-${{ matrix.toolset }}
 
@@ -238,7 +238,7 @@ jobs:
 
       - name: Upload to Release
         if: github.event_name == 'release'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist/kixdns-freebsd-${{ matrix.arch }}
 
