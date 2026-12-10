@@ -25,7 +25,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  RUST_TOOLCHAIN: "1.97.1"
+  RUST_TOOLCHAIN: "1.100.1"
   CARGO_TERM_COLOR: always
 
 jobs:
