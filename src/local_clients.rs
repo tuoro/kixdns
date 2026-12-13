@@ -111,17 +111,28 @@ impl LocalClients {
         false
     }
 
-    /// `client` 是不是本地客户端：固定的那些地址段，或者本机网卡上配着的网段。IPv4 映射的 IPv6 地址先还原成 IPv4
+    /// `client` 是不是本地客户端：固定的那些地址段，或者本机网卡上配着的网段。IPv4 映射的 IPv6 地址先还原成 IPv4。
+    /// 本地来源不读钟：判断只有几次前缀比较，钟只在不是本地、要看该不该重读网段时才读
     /// Whether `client` is a local client: one of the fixed address ranges, or a network configured on
-    /// this machine's interfaces. An IPv4-mapped IPv6 address is taken as its IPv4 address first
+    /// this machine's interfaces. An IPv4-mapped IPv6 address is taken as its IPv4 address first. A
+    /// local source reads no clock: deciding is a few prefix comparisons, and the clock is read only
+    /// for what is not local, to tell whether the networks are due to be read again
     #[inline]
     fn is_local(&self, client: IpAddr) -> bool {
-        self.is_local_at(client.to_canonical(), crate::sparse_log::since_start())
+        self.judge(client, crate::sparse_log::since_start)
     }
 
     /// 同 [`Self::is_local`]，时刻由调用者给（测试能往前拨）/ As [`Self::is_local`] with the moment given by
     /// the caller (which tests move forward)
+    #[cfg(test)]
     fn is_local_at(&self, client: IpAddr, now_ms: u64) -> bool {
+        self.judge(client, || now_ms)
+    }
+
+    /// 判断本身：`now` 只在不是本地时才调用 / The decision itself, `now` called only for what is not local
+    #[inline]
+    fn judge(&self, client: IpAddr, now: impl FnOnce() -> u64) -> bool {
+        let client = client.to_canonical();
         #[cfg(test)]
         if let Some(classify) = &self.classify {
             return classify(client);
@@ -131,7 +142,7 @@ impl LocalClients {
         }
         // 不在读到的网段里：隔了 10 秒以上就再读一次本机网卡，重判 / Not among the networks read: with 10 s
         // gone since the last read, they are read again and the source judged again
-        self.reread_networks_if_due(now_ms) && self.in_networks(client)
+        self.reread_networks_if_due(now()) && self.in_networks(client)
     }
 
     /// `client` 在不在读到的本机网段里：只 load 一次，不加锁、不分配 / Whether `client` is among the networks
