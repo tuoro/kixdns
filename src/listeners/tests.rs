@@ -4430,3 +4430,40 @@ async fn local_clients_only_drops_what_is_not_local() {
     assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
     tcp.abort();
 }
+
+/// 轮流时不是本地客户端的报文在排队之前就丢：公网洪泛的来源（伪造的每个都算一台新设备）占不到排队的名额，
+/// 本地设备照排、照答。这条报文也不进 `answer`，所以同一条不会记两次拒绝（见 `Turns::offer`）
+/// Taking turns, what is not a local client is dropped before it is queued: a flood's sources from
+/// the Internet (a forged one counting as a new device each) take none of the queue's places, while
+/// a local device is queued and answered as before. The datagram never reaches `answer` either, so
+/// one is refused once (see `Turns::offer`)
+#[tokio::test]
+async fn taking_turns_drops_what_is_not_local_before_it_is_queued() {
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let pending = Arc::new(PendingReplies::default());
+    let from = SocketAddr::from(([203, 0, 113, 7], 53000));
+
+    let engine = Arc::new(
+        static_engine().with_local_clients(Arc::new(LocalClients::for_tests(true, |_| false))),
+    );
+    let mut answering = UdpAnswering::new(&socket, &engine, &pending);
+    let mut turns = answering.begin_turns_one_by_one();
+    turns.offer(b"query", from.ip(), ReplyTo::from(from), &answering);
+    assert!(
+        turns.queue.is_empty(),
+        "nothing from a non-local source is queued"
+    );
+    assert_eq!(turns.queue.devices(), 0, "no device holds a place");
+    assert!(turns.next(&answering).is_none(), "and nothing to answer");
+
+    let engine = Arc::new(
+        static_engine().with_local_clients(Arc::new(LocalClients::with_networks(true, Vec::new()))),
+    );
+    let mut answering = UdpAnswering::new(&socket, &engine, &pending);
+    let mut turns = answering.begin_turns_one_by_one();
+    let local = SocketAddr::from(([127, 0, 0, 1], 53001));
+    turns.offer(b"query", local.ip(), ReplyTo::from(local), &answering);
+    assert!(!turns.queue.is_empty(), "a local source is queued");
+    assert_eq!(turns.queue.devices(), 1, "holding its place");
+    assert!(turns.next(&answering).is_some(), "and comes up in turn");
+}

@@ -1230,6 +1230,17 @@ impl<P, R> Turns<P, R> {
     /// share at once but below capacity on average would be caught by the large buffer without
     /// turns; only drops that would happen without turns count (see [`Self::note_read`])
     fn offer(&mut self, packet: &[u8], client: IpAddr, peer: P, answering: &UdpAnswering<'_>) {
+        // 只服务本地客户端时，不是本地客户端的报文在排队之前就丢：洪泛时正是这些来源（伪造的更是每个都算一台新设备）
+        // 会把排队的名额占满，把本地设备挤在外面（见 `LocalClients`）。`answer` 那边还判一次，是给不轮流的路用的；
+        // 这里放进去的报文到了那里也照样判，同一条只记一次告警
+        // With only local clients served, what is not one is dropped before it is queued: a flood's
+        // sources are exactly what would take the queue's places (forged ones each counting as a new
+        // device), crowding the local devices out (see `LocalClients`). `answer` judges it again for
+        // the way that does not take turns; what is queued here is judged there too, so one datagram
+        // is logged once
+        if !answering.engine.local_clients().accepts(client, "udp") {
+            return;
+        }
         if !self.queue.offer(packet, Device::of(client), peer) {
             let manager = &answering.engine.permit_manager;
             manager.count_refused(crate::engine::concurrency::Defence::Queue);

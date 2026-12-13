@@ -4,8 +4,9 @@
 //!
 //! 「本地」是这些：IPv4 的环回 127.0.0.0/8、链路本地 169.254.0.0/16、私有地址 10.0.0.0/8、172.16.0.0/12、192.168.0.0/16
 //! 和运营商级 NAT 共享地址 100.64.0.0/10（Tailscale 用它），IPv6 的环回 ::1、链路本地 fe80::/10 和唯一本地 fc00::/7，
-//! 再加上本机各个网卡上配着的网段（IPv4 按地址和子网掩码算，IPv6 按地址和前缀长度算，不假定 /64：局域网里用公网 IPv6 地址
-//! 的主机、本机网卡上的公网 IPv4 子网也算本地）。未指定地址（0.0.0.0、::）、组播和其他一律不算。
+//! 再加上本机各个网卡上配着的网段（IPv4 按地址和子网掩码算；IPv6 按地址和前缀长度算，比 /64 还细的按它所在的 /64 算，
+//! 见 `socket_utils::local_networks`：有状态 DHCPv6 给本机的是 /128，局域网里别的主机用的是同一个 /64 里的地址；
+//! 局域网里用公网 IPv6 地址的主机、本机网卡上的公网 IPv4 子网也算本地）。未指定地址（0.0.0.0、::）、组播和其他一律不算。
 //!
 //! 本机网段在启动时读一次（见 `socket_utils::local_networks`）；碰到一个不在里面的来源、距上次读取又过了 10 秒以上，就再读
 //! 一次重判：运营商换了 IPv6 前缀也跟得上，公网上的扫描最多每 10 秒让它读一次。读到的网段在各 worker 之间共享，判断时只
@@ -21,10 +22,11 @@
 //! Local is: IPv4 loopback 127.0.0.0/8, link-local 169.254.0.0/16, private 10.0.0.0/8, 172.16.0.0/12
 //! and 192.168.0.0/16, and carrier-grade NAT's shared 100.64.0.0/10 (Tailscale uses it); IPv6
 //! loopback ::1, link-local fe80::/10 and unique local fc00::/7; and the networks configured on this
-//! machine's interfaces (IPv4 by its address and netmask, IPv6 by its address and prefix length, no
-//! /64 assumed: hosts of the local network on public IPv6 addresses and public IPv4 subnets of a
-//! local interface count too). Unspecified addresses (0.0.0.0, ::), multicast and everything else
-//! do not.
+//! machine's interfaces (IPv4 by its address and netmask; IPv6 by its address and prefix length,
+//! anything finer than a /64 taken as its /64, see `socket_utils::local_networks`: stateful DHCPv6
+//! gives this machine a /128 while the other hosts of the local network use addresses of that same
+//! /64; hosts of the local network on public IPv6 addresses and public IPv4 subnets of a local
+//! interface count too). Unspecified addresses (0.0.0.0, ::), multicast and everything else do not.
 //!
 //! The networks are read once at startup (see `socket_utils::local_networks`), and again when a
 //! source is not among them and 10 s have passed since the last read: an operator changing the IPv6
@@ -351,15 +353,22 @@ mod tests {
         }
     }
 
-    /// 本机网卡上配着的网段也算本地：里面的是，紧挨着外面的不是；IPv6 按真实的前缀长度，不假定 /64
+    /// 本机网卡上配着的网段也算本地：里面的是，紧挨着外面的不是；IPv6 按真实的前缀长度，不比 /64 细的照它自己的（比 /64
+    /// 细的按 /64 算，见 `socket_utils::local_networks`），同一个 /64 里的主机都算
     /// The networks configured on this machine's interfaces count too: inside is local, just outside
-    /// is not; IPv6 by its real prefix length, no /64 assumed
+    /// is not; IPv6 by its real prefix length, one no finer than a /64 as it is (anything finer taken
+    /// as its /64, see `socket_utils::local_networks`), so every host of one /64 counts
     #[test]
     fn the_networks_of_the_interfaces_count_as_local() {
         let clients = LocalClients::with_networks(
             true,
-            ["203.0.113.0/28", "2001:db8:1::/48", "2001:db8:100::/56"]
-                .map(|text| text.parse().expect("a network")),
+            [
+                "203.0.113.0/28",
+                "2001:db8:1::/48",
+                "2001:db8:100::/56",
+                "2001:db8:200::/64",
+            ]
+            .map(|text| text.parse().expect("a network")),
         );
         for (text, local) in [
             ("203.0.113.0", true),
@@ -372,6 +381,10 @@ mod tests {
             ("2001:db8:100::1", true),
             ("2001:db8:100:ff::1", true),
             ("2001:db8:101::1", false),
+            ("2001:db8:200::1", true),
+            ("2001:db8:200:0:ffff::1", true),
+            ("2001:db8:200:1::1", false),
+            ("2001:db8:201::1", false),
         ] {
             assert_eq!(
                 clients.accepts(address(text), "udp"),
@@ -393,7 +406,7 @@ mod tests {
         }
     }
 
-    /// 开关开着时，判断说不受本地就什么都不接 / With the switch on, what the decision calls not local is not taken
+    /// 开关开着时，判断说不是本地就什么都不接 / With the switch on, what the decision calls not local is not taken
     #[test]
     fn what_is_not_local_is_refused_with_the_switch_on() {
         let clients = LocalClients::for_tests(true, |client| client == address("192.168.1.1"));

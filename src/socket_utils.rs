@@ -357,22 +357,34 @@ fn global_networks(addresses: impl IntoIterator<Item = std::net::Ipv6Addr>) -> V
     networks
 }
 
-/// 本机网卡上配着的网段，IPv4 和 IPv6 都有：IPv4 按地址和子网掩码算，IPv6 按地址和前缀长度算（不假定 /64），截掉主机位
-/// 以后去重排好；读不到时是空的。`settings.local_clients_only` 靠它认出本地客户端，本机网卡上的公网子网也算
+/// 本机网卡上配着的网段，IPv4 和 IPv6 都有：IPv4 按地址和子网掩码算，IPv6 按地址和前缀长度算（比 /64 还细的按它所在的
+/// /64 算，见 [`networks_of`]），截掉主机位以后去重排好；读不到时是空的。`settings.local_clients_only` 靠它认出本地客户端，
+/// 本机网卡上的公网子网也算
 /// The networks configured on this machine's interfaces, IPv4 and IPv6 alike: IPv4 by its address
-/// and netmask, IPv6 by its address and prefix length (no /64 assumed), host bits cut off, sorted
-/// without repeats; empty when they cannot be read. `settings.local_clients_only` knows a local
-/// client by them, public subnets of a local interface included
+/// and netmask, IPv6 by its address and prefix length (anything finer than a /64 taken as its /64,
+/// see [`networks_of`]), host bits cut off, sorted without repeats; empty when they cannot be
+/// read. `settings.local_clients_only` knows a local client by them, public subnets of a local
+/// interface included
 pub fn local_networks() -> Vec<ipnet::IpNet> {
     networks_of(local_addresses())
 }
 
-/// 地址连同前缀长度换成截好的网段，去重排好 / Addresses with their prefix lengths turned into
-/// networks, host bits cut off, sorted without repeats
+/// 地址连同前缀长度换成截好的网段，去重排好。IPv6 的前缀比 /64 还细的按它所在的 /64 算：有状态 DHCPv6 给本机的是一个
+/// /128，前缀只盖住它自己，而局域网里别的主机用的是同一个 /64 里的公网地址，按 /128 算就把它们都挡在外面了；流控认同网段
+/// 主机也是按 /64（见 [`local_ipv6_networks`]）。IPv4 和前缀不比 /64 细的 IPv6 照它自己的
+/// Addresses with their prefix lengths turned into networks, host bits cut off, sorted without
+/// repeats. An IPv6 prefix finer than /64 is taken as the /64 it is in: stateful DHCPv6 gives this
+/// machine a /128, a prefix covering that address alone, while the other hosts of the local network
+/// use public addresses of that same /64, and by a /128 they would all be kept out; flow control
+/// tells the hosts of one network by the /64 too (see [`local_ipv6_networks`]). IPv4 and IPv6 no
+/// finer than a /64 are taken as they are
 fn networks_of(addresses: impl IntoIterator<Item = (std::net::IpAddr, u8)>) -> Vec<ipnet::IpNet> {
     use std::net::IpAddr;
 
     use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+
+    /// IPv6 的前缀长度最多算到这里：再细的按 /64 算 / An IPv6 prefix counts as no finer than this: anything finer is taken as a /64
+    const V6_PREFIX_MOST: u8 = 64;
 
     let mut networks: Vec<IpNet> = addresses
         .into_iter()
@@ -380,7 +392,7 @@ fn networks_of(addresses: impl IntoIterator<Item = (std::net::IpAddr, u8)>) -> V
             IpAddr::V4(address) => Ipv4Net::new(address, prefix)
                 .ok()
                 .map(|network| IpNet::V4(network.trunc())),
-            IpAddr::V6(address) => Ipv6Net::new(address, prefix)
+            IpAddr::V6(address) => Ipv6Net::new(address, prefix.min(V6_PREFIX_MOST))
                 .ok()
                 .map(|network| IpNet::V6(network.trunc())),
         })
@@ -426,9 +438,11 @@ mod local_network_tests {
         }
     }
 
-    /// 网段按前缀长度截掉主机位，同一个网段只记一次，IPv4 和 IPv6 都在，前缀长度不对的不要
+    /// 网段按前缀长度截掉主机位，同一个网段只记一次，IPv4 和 IPv6 都在，前缀长度不对的不要；IPv6 的前缀比 /64 还细的
+    /// 按它所在的 /64 算，不比 /64 细的照它自己的
     /// Networks have their host bits cut off by the prefix length, one network is noted once, IPv4 and
-    /// IPv6 are both there, and one whose prefix length makes no sense is left out
+    /// IPv6 are both there, and one whose prefix length makes no sense is left out; an IPv6 prefix
+    /// finer than a /64 is taken as the /64 it is in, and one no finer as it is
     #[test]
     fn addresses_with_their_prefixes_give_networks() {
         let parse = |text: &str| -> (std::net::IpAddr, u8) {
@@ -443,15 +457,27 @@ mod local_network_tests {
                 "192.168.1.10/24",
                 "192.168.1.20/24",
                 "203.0.113.5/24",
+                "192.0.2.1/32",
                 "2001:db8:1::5/48",
                 "2001:db8:1:2::5/48",
+                "2001:db8:2::5/128",
+                "2001:db8:3:1::5/100",
+                "2001:db8:4::5/56",
                 "192.0.2.1/33",
             ]
             .map(parse),
         );
-        let want: Vec<ipnet::IpNet> = ["192.168.1.0/24", "203.0.113.0/24", "2001:db8:1::/48"]
-            .map(|text| text.parse().expect("a network"))
-            .to_vec();
+        let want: Vec<ipnet::IpNet> = [
+            "192.0.2.1/32",
+            "192.168.1.0/24",
+            "203.0.113.0/24",
+            "2001:db8:1::/48",
+            "2001:db8:2::/64",
+            "2001:db8:3:1::/64",
+            "2001:db8:4::/56",
+        ]
+        .map(|text| text.parse().expect("a network"))
+        .to_vec();
         assert_eq!(networks, want);
     }
 

@@ -264,7 +264,7 @@ These sources are local clients (a source that is an IPv4-mapped IPv6 address `:
 
 - IPv4: loopback `127.0.0.0/8`; link-local `169.254.0.0/16`; private `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`; and carrier-grade NAT's shared `100.64.0.0/10` (Tailscale uses it).
 - IPv6: loopback `::1`; link-local `fe80::/10`; unique local `fc00::/7`.
-- The networks configured on this machine's interfaces: IPv4 by its address and netmask, IPv6 by its address and prefix length (no /64 assumed). Hosts of the local network on public IPv6 addresses, and public IPv4 subnets of a local interface, count as local too.
+- The networks configured on this machine's interfaces: IPv4 by its address and netmask; IPv6 by its address and prefix length, anything finer than a /64 taken as its /64 (stateful DHCPv6 gives this machine a /128, a prefix covering that address alone, while the other hosts of the local network use public addresses of that same /64; flow control tells the hosts of one network by the /64 too). Hosts of the local network on public IPv6 addresses, and public IPv4 subnets of a local interface, count as local too.
 
 Unspecified addresses (`0.0.0.0`, `::`), multicast and any other address do not. The networks are read once at startup, and again when a source is not among them and 10 seconds have passed since the last read, so an operator changing the IPv6 prefix is followed. What was read is shared by every worker, and deciding takes no lock and no system call per query.
 
