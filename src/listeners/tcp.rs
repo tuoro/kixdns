@@ -36,6 +36,12 @@ pub(super) async fn run_tcp(listener: TcpListener, engine: Engine) -> ! {
                 continue;
             }
         };
+        // 只服务本地客户端时，不是本地客户端的连接在读任何数据之前就关掉（见 `LocalClients`）
+        // With only local clients served, a connection that is not one is closed before anything is
+        // read (see `LocalClients`)
+        if !engine.local_clients().accepts(peer.ip(), "tcp") {
+            continue;
+        }
         // RFC 1035 §4.2.2: DNS-over-TCP uses a 2-byte length prefix per message.
         // Disable Nagle's algorithm (TCP_NODELAY) to prevent the length-prefix write
         // and body write from being coalesced, which interacts badly with the peer's

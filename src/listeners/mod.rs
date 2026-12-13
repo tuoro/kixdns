@@ -1053,6 +1053,12 @@ impl<'a> UdpAnswering<'a> {
     ) -> bool {
         let to = to.into();
         let peer = to.peer;
+        // 只服务本地客户端时，不是本地客户端的来源直接丢掉，什么都不回（连解析都不做，见 `LocalClients`）
+        // With only local clients served, a source that is not one is dropped unanswered, unparsed
+        // too (see `LocalClients`)
+        if !self.engine.local_clients().accepts(peer.ip(), "udp") {
+            return false;
+        }
         self.request_count += 1;
         if self.request_count >= 100 {
             self.request_count = 0;

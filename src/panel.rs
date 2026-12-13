@@ -1237,6 +1237,7 @@ impl PanelMetrics {
                 "config_qtype_names_v1",
                 "config_serve_stale_ttl_reset_v2",
                 "config_client_mac_v1",
+                "config_local_clients_only_v1",
                 "metrics_upstream_precision_v1",
                 "metrics_upstream_response_latency_v1",
                 "querylog_v1",

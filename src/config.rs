@@ -133,6 +133,13 @@ pub struct GlobalSettings {
     /// see `engine::concurrency`. The five numbers such as `flow_control_initial_permits` it used
     /// to have are gone; an old configuration still holding them loads as before, to no effect
     pub flow_control_enabled: bool,
+    /// 只服务本地客户端（默认关）：来源地址不在本机网段里的查询什么都不回——UDP 直接丢掉，TCP 和入站 DoH 在接受连接以后、
+    /// 读到任何数据（DoH 还有 TLS 握手）之前关掉。哪些来源算本地、它防不住什么，见 `docs/configuration.md` 的「只服务本地客户端」
+    /// Only serve local clients (off by default): a query whose source is not on this machine's
+    /// networks is answered nothing -- UDP drops it, and TCP and inbound DoH close the connection
+    /// after accepting it and before reading anything (or, for DoH, the TLS handshake). What counts as
+    /// local, and what it cannot keep out, is in "Local clients only" in `docs/configuration.md`
+    pub local_clients_only: bool,
     /// RFC 8767: 上游不可用时返回过期缓存（默认 false）/ RFC 8767: Serve stale cached data when upstream is unavailable (default false)
     pub serve_stale: bool,
     /// RFC 8767: 过期缓存响应的 TTL（秒，默认 30）/ RFC 8767: TTL for stale responses (seconds, default 30)
@@ -217,6 +224,7 @@ impl Default for GlobalSettings {
             // `DoqMuxClient::early_data_refused` in doq.rs)
             doq_enable_0rtt: true,
             flow_control_enabled: false,
+            local_clients_only: false,
             cache_capacity: 10_000,
             cache_max_ttl: 86400,
             dashmap_shards: 0, // 0 means use DashMap default (num_cpus * 4)
@@ -996,6 +1004,7 @@ impl GlobalSettings {
                 request_timeout_ms,
                 response_jump_limit,
                 enable_tcp_fallback,
+                local_clients_only,
                 serve_stale,
                 serve_stale_ttl,
                 serve_stale_expire_ttl,
@@ -4755,6 +4764,7 @@ mod validation_tests {
         assert!(settings.doq_enable_0rtt, "doq_enable_0rtt");
         assert!(settings.bootstrap.is_empty(), "bootstrap");
         assert!(!settings.flow_control_enabled, "flow_control_enabled");
+        assert!(!settings.local_clients_only, "local_clients_only");
         assert!(!settings.serve_stale, "serve_stale");
         assert_eq!(settings.serve_stale_ttl, 30, "serve_stale_ttl");
         assert_eq!(
@@ -5121,6 +5131,7 @@ mod validation_tests {
         configured.flow_control_enabled = !configured.flow_control_enabled;
         configured.upstream_timeout_ms += 1;
         configured.serve_stale = !configured.serve_stale;
+        configured.local_clients_only = !configured.local_clients_only;
         configured.default_upstream = "9.9.9.9:53".into();
         assert_eq!(
             configured.restart_pending(&running),

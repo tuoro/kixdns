@@ -573,6 +573,9 @@ fn hash_global_settings_semantics(settings: &GlobalSettings, hasher: &mut impl H
         doq_enable_0rtt: _,
         bootstrap: _,
         flow_control_enabled: _,
+        // 只决定接不接谁，答什么不变：改了不让缓存换代 / It decides whom to answer, not what is answered: a
+        // change leaves the caches alone
+        local_clients_only: _,
         // No longer have any effect (see `GlobalSettings`), so they leave the caches alone
         // 已不起作用（见 `GlobalSettings`），不让缓存换代
     } = settings;

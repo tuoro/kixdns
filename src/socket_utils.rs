@@ -334,7 +334,14 @@ pub fn udp_receive_drops(_socket: &tokio::net::UdpSocket) -> Option<u32> {
 /// sorted without repeats; empty when they cannot be read. Flow control tells the hosts on the
 /// kernel's own network by them
 pub fn local_ipv6_networks() -> Vec<u64> {
-    global_networks(local_ipv6_addresses())
+    global_networks(
+        local_addresses()
+            .into_iter()
+            .filter_map(|(address, _)| match address {
+                std::net::IpAddr::V6(address) => Some(address),
+                std::net::IpAddr::V4(_) => None,
+            }),
+    )
 }
 
 /// 这些地址里公网的（2000::/3）所在的 /64，去重排好 / The /64s of those addresses that are global
@@ -344,6 +351,39 @@ fn global_networks(addresses: impl IntoIterator<Item = std::net::Ipv6Addr>) -> V
         .into_iter()
         .filter(|ip| ip.segments()[0] & 0xe000 == 0x2000)
         .map(|ip| (u128::from(ip) >> 64) as u64)
+        .collect();
+    networks.sort_unstable();
+    networks.dedup();
+    networks
+}
+
+/// 本机网卡上配着的网段，IPv4 和 IPv6 都有：IPv4 按地址和子网掩码算，IPv6 按地址和前缀长度算（不假定 /64），截掉主机位
+/// 以后去重排好；读不到时是空的。`settings.local_clients_only` 靠它认出本地客户端，本机网卡上的公网子网也算
+/// The networks configured on this machine's interfaces, IPv4 and IPv6 alike: IPv4 by its address
+/// and netmask, IPv6 by its address and prefix length (no /64 assumed), host bits cut off, sorted
+/// without repeats; empty when they cannot be read. `settings.local_clients_only` knows a local
+/// client by them, public subnets of a local interface included
+pub fn local_networks() -> Vec<ipnet::IpNet> {
+    networks_of(local_addresses())
+}
+
+/// 地址连同前缀长度换成截好的网段，去重排好 / Addresses with their prefix lengths turned into
+/// networks, host bits cut off, sorted without repeats
+fn networks_of(addresses: impl IntoIterator<Item = (std::net::IpAddr, u8)>) -> Vec<ipnet::IpNet> {
+    use std::net::IpAddr;
+
+    use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+
+    let mut networks: Vec<IpNet> = addresses
+        .into_iter()
+        .filter_map(|(address, prefix)| match address {
+            IpAddr::V4(address) => Ipv4Net::new(address, prefix)
+                .ok()
+                .map(|network| IpNet::V4(network.trunc())),
+            IpAddr::V6(address) => Ipv6Net::new(address, prefix)
+                .ok()
+                .map(|network| IpNet::V6(network.trunc())),
+        })
         .collect();
     networks.sort_unstable();
     networks.dedup();
@@ -385,10 +425,84 @@ mod local_network_tests {
             assert_eq!(network >> 61, 1, "{network:x}");
         }
     }
+
+    /// 网段按前缀长度截掉主机位，同一个网段只记一次，IPv4 和 IPv6 都在，前缀长度不对的不要
+    /// Networks have their host bits cut off by the prefix length, one network is noted once, IPv4 and
+    /// IPv6 are both there, and one whose prefix length makes no sense is left out
+    #[test]
+    fn addresses_with_their_prefixes_give_networks() {
+        let parse = |text: &str| -> (std::net::IpAddr, u8) {
+            let (address, prefix) = text.split_once('/').expect("address/prefix");
+            (
+                address.parse().expect("an address"),
+                prefix.parse().expect("a prefix"),
+            )
+        };
+        let networks = networks_of(
+            [
+                "192.168.1.10/24",
+                "192.168.1.20/24",
+                "203.0.113.5/24",
+                "2001:db8:1::5/48",
+                "2001:db8:1:2::5/48",
+                "192.0.2.1/33",
+            ]
+            .map(parse),
+        );
+        let want: Vec<ipnet::IpNet> = ["192.168.1.0/24", "203.0.113.0/24", "2001:db8:1::/48"]
+            .map(|text| text.parse().expect("a network"))
+            .to_vec();
+        assert_eq!(networks, want);
+    }
+
+    /// 前缀长度从掩码前面几个 1 数出来：255.255.255.0 是 /24，ffff:ffff:ffff:: 是 /48，全零是 /0
+    /// The prefix length is counted from the ones a mask leads with: 255.255.255.0 is a /24,
+    /// ffff:ffff:ffff:: a /48, and all zeroes a /0
+    #[cfg(unix)]
+    #[test]
+    fn a_masks_leading_ones_give_the_prefix_length() {
+        for (mask, prefix) in [
+            ("255.0.0.0", 8),
+            ("255.255.0.0", 16),
+            ("255.255.255.0", 24),
+            ("255.255.255.255", 32),
+            ("0.0.0.0", 0),
+        ] {
+            let mask: std::net::Ipv4Addr = mask.parse().expect("a mask");
+            assert_eq!(prefix_of_v4_mask(u32::from(mask)), prefix, "{mask}");
+        }
+        for (mask, prefix) in [
+            ("ffff:ffff:ffff::", 48),
+            ("ffff:ffff:ffff:ffff::", 64),
+            ("::", 0),
+        ] {
+            let mask: std::net::Ipv6Addr = mask.parse().expect("a mask");
+            assert_eq!(prefix_of_v6_mask(mask.octets()), prefix, "{mask}");
+        }
+    }
 }
 
+/// 掩码前面有几个 1，就是前缀长度 / How many ones the mask leads with is the prefix length
 #[cfg(unix)]
-fn local_ipv6_addresses() -> Vec<std::net::Ipv6Addr> {
+fn prefix_of_v4_mask(mask: u32) -> u8 {
+    mask.leading_ones() as u8
+}
+
+/// 同 [`prefix_of_v4_mask`]，IPv6 的掩码 / As [`prefix_of_v4_mask`] with an IPv6 mask
+#[cfg(unix)]
+fn prefix_of_v6_mask(mask: [u8; 16]) -> u8 {
+    u128::from_be_bytes(mask).leading_ones() as u8
+}
+
+/// 本机网卡上配着的地址连同前缀长度：IPv4 的前缀从子网掩码数出来，IPv6 的从它自己的掩码数出来（不假定 /64）。没有地址、
+/// 或者没有掩码（算不出网段）的不要
+/// The addresses configured on this machine's interfaces with their prefix lengths: an IPv4 one
+/// counted from its netmask, an IPv6 one from its own mask (no /64 assumed). Addresses without a
+/// netmask, whose network cannot be worked out, are left out
+#[cfg(unix)]
+fn local_addresses() -> Vec<(std::net::IpAddr, u8)> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs 填好一张链表，用完由 freeifaddrs 释放 / getifaddrs fills a list freed by freeifaddrs
     if unsafe { libc::getifaddrs(&mut list) } != 0 {
@@ -397,14 +511,31 @@ fn local_ipv6_addresses() -> Vec<std::net::Ipv6Addr> {
     let mut found = Vec::new();
     let mut entry = list;
     while !entry.is_null() {
-        // SAFETY: 链表里的每一项在 freeifaddrs 之前都有效；地址的族是 AF_INET6 时它就是 sockaddr_in6
-        // SAFETY: every entry of the list is valid until freeifaddrs; an address of family
-        // AF_INET6 is a sockaddr_in6
+        // SAFETY: 链表里的每一项在 freeifaddrs 之前都有效；地址的族是 AF_INET、AF_INET6 时，地址和同族的掩码分别是
+        // sockaddr_in、sockaddr_in6
+        // SAFETY: every entry of the list is valid until freeifaddrs; an address of family AF_INET or
+        // AF_INET6 and the mask of that family are a sockaddr_in or a sockaddr_in6
         unsafe {
             let ifa = &*entry;
-            if !ifa.ifa_addr.is_null() && i32::from((*ifa.ifa_addr).sa_family) == libc::AF_INET6 {
-                let addr = &*ifa.ifa_addr.cast::<libc::sockaddr_in6>();
-                found.push(std::net::Ipv6Addr::from(addr.sin6_addr.s6_addr));
+            let (address, mask) = (ifa.ifa_addr, ifa.ifa_netmask);
+            if !address.is_null() && !mask.is_null() {
+                match i32::from((*address).sa_family) {
+                    libc::AF_INET => {
+                        let address = &*address.cast::<libc::sockaddr_in>();
+                        let mask = &*mask.cast::<libc::sockaddr_in>();
+                        let address = Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr));
+                        let prefix = prefix_of_v4_mask(u32::from_be(mask.sin_addr.s_addr));
+                        found.push((IpAddr::V4(address), prefix));
+                    }
+                    libc::AF_INET6 => {
+                        let address = &*address.cast::<libc::sockaddr_in6>();
+                        let mask = &*mask.cast::<libc::sockaddr_in6>();
+                        let address = Ipv6Addr::from(address.sin6_addr.s6_addr);
+                        let prefix = prefix_of_v6_mask(mask.sin6_addr.s6_addr);
+                        found.push((IpAddr::V6(address), prefix));
+                    }
+                    _ => {}
+                }
             }
             entry = ifa.ifa_next;
         }
@@ -415,13 +546,17 @@ fn local_ipv6_addresses() -> Vec<std::net::Ipv6Addr> {
 }
 
 #[cfg(windows)]
-fn local_ipv6_addresses() -> Vec<std::net::Ipv6Addr> {
+fn local_addresses() -> Vec<(std::net::IpAddr, u8)> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
     use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
         GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
     };
-    use windows_sys::Win32::Networking::WinSock::{AF_INET6, SOCKADDR_IN6};
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+    };
 
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     let mut size: u32 = 16 * 1024;
@@ -434,7 +569,7 @@ fn local_ipv6_addresses() -> Vec<std::net::Ipv6Addr> {
         // SAFETY: the buffer holds size bytes; when too small it gives ERROR_BUFFER_OVERFLOW and the size needed
         let result = unsafe {
             GetAdaptersAddresses(
-                u32::from(AF_INET6),
+                u32::from(AF_UNSPEC),
                 flags,
                 std::ptr::null(),
                 first,
@@ -449,17 +584,33 @@ fn local_ipv6_addresses() -> Vec<std::net::Ipv6Addr> {
         }
         let mut found = Vec::new();
         let mut adapter = first.cast_const();
-        // SAFETY: 链表在缓冲里，缓冲一直活着；地址的族是 AF_INET6 时它就是 SOCKADDR_IN6
-        // SAFETY: the lists live in the buffer, which stays alive; an address of family
-        // AF_INET6 is a SOCKADDR_IN6
+        // SAFETY: 链表在缓冲里，缓冲一直活着；地址的族是 AF_INET、AF_INET6 时分别是 SOCKADDR_IN、SOCKADDR_IN6，前缀长度
+        // 系统一起给出（`OnLinkPrefixLength`）
+        // SAFETY: the lists live in the buffer, which stays alive; an address of family AF_INET or
+        // AF_INET6 is a SOCKADDR_IN or a SOCKADDR_IN6, the prefix length given along with it
+        // (`OnLinkPrefixLength`)
         unsafe {
             while !adapter.is_null() {
                 let mut unicast = (*adapter).FirstUnicastAddress.cast_const();
                 while !unicast.is_null() {
                     let sockaddr = (*unicast).Address.lpSockaddr;
-                    if !sockaddr.is_null() && (*sockaddr).sa_family == AF_INET6 {
-                        let v6 = &*sockaddr.cast::<SOCKADDR_IN6>();
-                        found.push(std::net::Ipv6Addr::from(v6.sin6_addr.u.Byte));
+                    let prefix = (*unicast).OnLinkPrefixLength;
+                    if !sockaddr.is_null() {
+                        match (*sockaddr).sa_family {
+                            AF_INET => {
+                                let v4 = &*sockaddr.cast::<SOCKADDR_IN>();
+                                let address = Ipv4Addr::from(u32::from_be(v4.sin_addr.S_un.S_addr));
+                                found.push((IpAddr::V4(address), prefix));
+                            }
+                            AF_INET6 => {
+                                let v6 = &*sockaddr.cast::<SOCKADDR_IN6>();
+                                found.push((
+                                    IpAddr::V6(Ipv6Addr::from(v6.sin6_addr.u.Byte)),
+                                    prefix,
+                                ));
+                            }
+                            _ => {}
+                        }
                     }
                     unicast = (*unicast).Next.cast_const();
                 }
@@ -472,7 +623,7 @@ fn local_ipv6_addresses() -> Vec<std::net::Ipv6Addr> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn local_ipv6_addresses() -> Vec<std::net::Ipv6Addr> {
+fn local_addresses() -> Vec<(std::net::IpAddr, u8)> {
     Vec::new()
 }
 

@@ -256,6 +256,12 @@ pub async fn run_doh(
                 continue;
             }
         };
+        // 只服务本地客户端时，不是本地客户端的连接在 TLS 握手之前就关掉（见 `LocalClients`）
+        // With only local clients served, a connection that is not one is closed before the TLS
+        // handshake begins (see `LocalClients`)
+        if !engine.local_clients().accepts(peer.ip(), "doh") {
+            continue;
+        }
         // 和 DNS over TCP 一样关掉 Nagle：TLS 握手和应答都是几段小写入，开着 Nagle 时后一段要等对端的
         // 延迟确认，新连接上第一个请求多等约 40 ms
         // Nagle is turned off, as for DNS over TCP: the TLS handshake and the answers are a few
@@ -976,6 +982,26 @@ mod tests {
             run_doh(listener, certificate, served, Arc::from("/dns-query")).await
         });
         (address, server, dir)
+    }
+
+    /// 只服务本地客户端时，判断说不是本地客户端的连接在 TLS 握手之前就关掉：连上什么都不发，也读不到任何东西
+    /// With only local clients served, a connection the decision calls not local is closed before
+    /// the TLS handshake begins: nothing at all is read from it, even before anything is sent
+    #[tokio::test]
+    async fn local_clients_only_closes_a_connection_before_the_handshake() {
+        use tokio::io::AsyncReadExt;
+
+        let engine = make_static_engine("NXDOMAIN").with_local_clients(Arc::new(
+            crate::local_clients::LocalClients::for_tests(true, |_| false),
+        ));
+        let (address, server, _dir) = doh_server(&engine).await;
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut buf = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("the connection is closed at once");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+        server.abort();
     }
 
     /// TLS 握手失败的告警说是哪个客户端：客户端连上来发的不是 TLS / The warning of a failed TLS
