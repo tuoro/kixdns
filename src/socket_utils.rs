@@ -746,10 +746,19 @@ mod without_netlink {
         request: &libc::ifreq,
         address: &libc::sockaddr_in,
     ) -> Option<(IpAddr, u8)> {
-        let mut mask_request: libc::ifreq = unsafe { std::mem::zeroed() };
-        mask_request.ifr_name = request.ifr_name;
-        // SAFETY: 名字填好以后，这个只读 ioctl 把掩码写进 ifr_addr / with the name filled in, this
-        // read-only ioctl writes the mask into ifr_addr
+        // SIOCGIFNETMASK 只给名字时取的是这个名字下第一个地址的掩码：同一块网卡上的次要地址（SIOCGIFCONF 也会
+        // 列出来，名字一样）会拿到主地址的掩码，把比它宽的网段也算成本地。所以要连着地址一起交：把 SIOCGIFCONF
+        // 返回的那一项整个复制过去（名字加上 AF_INET 的 ifr_addr），内核按名字加地址找那一个地址，次要地址才拿对它自己的
+        // Given only a name, SIOCGIFNETMASK takes the mask of the first address under that name: a
+        // secondary address of the same interface (SIOCGIFCONF lists it too, under the same name)
+        // would get the primary's mask, counting a network wider than its own as local. The address
+        // goes in too: the whole entry SIOCGIFCONF returned is copied over (the name with an AF_INET
+        // ifr_addr), and the kernel looks that one address up by name and address, so a secondary
+        // address gets its own mask
+        let mut mask_request = *request;
+        // SAFETY: 这一项来自 SIOCGIFCONF 填的缓冲区，名字和 AF_INET 的地址都在；这个只读 ioctl 把掩码写进 ifr_addr
+        // SAFETY: this entry comes from the buffer SIOCGIFCONF filled, name and AF_INET address alike;
+        // this read-only ioctl writes the mask into ifr_addr
         if unsafe { libc::ioctl(socket, SIOCGIFNETMASK as _, &mut mask_request) } < 0 {
             return None;
         }
