@@ -4,6 +4,7 @@ use super::tcp::{
 };
 use super::*;
 use crate::engine::concurrency::WAITING_TO_RUN_AT_MOST;
+use crate::local_clients::LocalClients;
 use crate::matcher::RuntimePipelineConfig;
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RecordType};
@@ -4347,4 +4348,122 @@ async fn a_static_txt_that_does_not_fit_a_record_is_servfail_over_udp_and_tcp() 
 
     worker.abort();
     connection.abort();
+}
+
+/// 只服务本地客户端开着、本机网卡上一个网段也没读到时，环回来源照常有回答：UDP 和 TCP 都答，答的是规则里那个地址。
+/// 判断在 `run_tcp` 的接受循环里，所以 TCP 走真的监听口
+/// With only local clients served and no network read from an interface, loopback sources are
+/// still answered, on UDP and TCP alike, with the address of the rule. The decision sits in the
+/// accept loop of `run_tcp`, so TCP goes through a real listening socket
+#[tokio::test]
+async fn local_clients_only_still_answers_loopback_sources() {
+    let engine = || {
+        static_engine().with_local_clients(Arc::new(LocalClients::with_networks(true, Vec::new())))
+    };
+
+    let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let server_addr = server.local_addr().unwrap();
+    let worker = tokio::spawn(run_udp_worker(0, Arc::clone(&server), engine(), None));
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client
+        .send_to(&query("local-client.test", 7), server_addr)
+        .await
+        .unwrap();
+    let mut response = [0u8; 512];
+    let (len, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut response))
+        .await
+        .expect("an udp answer")
+        .unwrap();
+    let answer = Message::from_bytes(&response[..len]).expect("an answer");
+    assert_eq!((answer.metadata.id, answer.answers.len()), (7, 1));
+    worker.abort();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_addr = listener.local_addr().unwrap();
+    let tcp = tokio::spawn(run_tcp(listener, engine()));
+    let mut client = TcpStream::connect(tcp_addr).await.unwrap();
+    client
+        .write_all(&tcp_frame("local-client.test", 8))
+        .await
+        .unwrap();
+    let answer = Message::from_bytes(&read_tcp_answer(&mut client).await).expect("an answer");
+    assert_eq!((answer.metadata.id, answer.answers.len()), (8, 1));
+    tcp.abort();
+}
+
+/// 只服务本地客户端开着时，判断说不是本地客户端的来源：UDP 什么都不回，TCP 连上就被关掉，发过去的查询读不到回答
+/// With only local clients served, a source the decision calls not local is answered nothing over
+/// UDP, and its TCP connection is closed at once, the query sent on it read no answer
+#[tokio::test]
+async fn local_clients_only_drops_what_is_not_local() {
+    let engine =
+        || static_engine().with_local_clients(Arc::new(LocalClients::for_tests(true, |_| false)));
+
+    let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let server_addr = server.local_addr().unwrap();
+    let worker = tokio::spawn(run_udp_worker(0, Arc::clone(&server), engine(), None));
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client
+        .send_to(&query("dropped-client.test", 9), server_addr)
+        .await
+        .unwrap();
+    let mut response = [0u8; 512];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), client.recv_from(&mut response))
+            .await
+            .is_err(),
+        "nothing comes back"
+    );
+    worker.abort();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_addr = listener.local_addr().unwrap();
+    let tcp = tokio::spawn(run_tcp(listener, engine()));
+    let mut client = TcpStream::connect(tcp_addr).await.unwrap();
+    let _ = client
+        .write_all(&tcp_frame("dropped-client.test", 10))
+        .await;
+    let mut read = [0u8; 2];
+    let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut read))
+        .await
+        .expect("the connection is closed");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    tcp.abort();
+}
+
+/// 轮流时不是本地客户端的报文在排队之前就丢：公网洪泛的来源（伪造的每个都算一台新设备）占不到排队的名额，
+/// 本地设备照排、照答。这条报文也不进 `answer`，所以同一条不会记两次拒绝（见 `Turns::offer`）
+/// Taking turns, what is not a local client is dropped before it is queued: a flood's sources from
+/// the Internet (a forged one counting as a new device each) take none of the queue's places, while
+/// a local device is queued and answered as before. The datagram never reaches `answer` either, so
+/// one is refused once (see `Turns::offer`)
+#[tokio::test]
+async fn taking_turns_drops_what_is_not_local_before_it_is_queued() {
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let pending = Arc::new(PendingReplies::default());
+    let from = SocketAddr::from(([203, 0, 113, 7], 53000));
+
+    let engine = Arc::new(
+        static_engine().with_local_clients(Arc::new(LocalClients::for_tests(true, |_| false))),
+    );
+    let mut answering = UdpAnswering::new(&socket, &engine, &pending);
+    let mut turns = answering.begin_turns_one_by_one();
+    turns.offer(b"query", from.ip(), ReplyTo::from(from), &answering);
+    assert!(
+        turns.queue.is_empty(),
+        "nothing from a non-local source is queued"
+    );
+    assert_eq!(turns.queue.devices(), 0, "no device holds a place");
+    assert!(turns.next(&answering).is_none(), "and nothing to answer");
+
+    let engine = Arc::new(
+        static_engine().with_local_clients(Arc::new(LocalClients::with_networks(true, Vec::new()))),
+    );
+    let mut answering = UdpAnswering::new(&socket, &engine, &pending);
+    let mut turns = answering.begin_turns_one_by_one();
+    let local = SocketAddr::from(([127, 0, 0, 1], 53001));
+    turns.offer(b"query", local.ip(), ReplyTo::from(local), &answering);
+    assert!(!turns.queue.is_empty(), "a local source is queued");
+    assert_eq!(turns.queue.devices(), 1, "holding its place");
+    assert!(turns.next(&answering).is_some(), "and comes up in turn");
 }

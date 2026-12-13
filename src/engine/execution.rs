@@ -262,6 +262,11 @@ impl Engine {
         // the reported generation is the one this reload allocated.
         // 存储、代数与事件在重载锁内一起完成，事件中的代数就是本次分配的值。
         let mut geo_sources = self.reload_lock.lock();
+        // 只服务本地客户端重载即生效：开关跟着新配置走，已经收下的连接和查询不受影响
+        // Only serving local clients applies on a reload: the switch follows the new configuration,
+        // and what is already taken goes on
+        self.local_clients
+            .set_enabled(new_cfg.settings.local_clients_only);
         // serve_stale 重载即生效，能续用多久决定了应答过了 TTL 还留多久
         // serve_stale takes effect on reload, and how long an answer may be served stale
         // decides how long it stays past its TTL

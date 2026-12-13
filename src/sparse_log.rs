@@ -21,6 +21,9 @@ pub const EVERY: Duration = Duration::from_secs(10);
 /// 一处告警的节流：下一条什么时候能记，这期间没记的有几次 / The throttle of one place's warnings: when
 /// the next may be logged, and how many went unlogged meanwhile
 pub struct Sparse {
+    /// 两条告警至少隔多久，[`Self::new`] 的是 [`EVERY`] / How far apart at least two warnings are,
+    /// [`EVERY`] for [`Self::new`]
+    every: Duration,
     /// 下一条能记的时刻，从 [`since_start`] 的起点算的毫秒数 / When the next may be logged, in milliseconds
     /// from the start of [`since_start`]
     next_ms: AtomicU64,
@@ -29,7 +32,15 @@ pub struct Sparse {
 
 impl Sparse {
     pub const fn new() -> Self {
+        Self::every(EVERY)
+    }
+
+    /// 一处告警的节流，间隔是 `every`：被挡住的外来查询那样自己定节奏的地方用它（见 `local_clients`）
+    /// The throttle of one place's warnings `every` apart: for a place whose pace it sets itself, such
+    /// as the foreign queries turned away (see `local_clients`)
+    pub const fn every(every: Duration) -> Self {
         Self {
+            every,
             next_ms: AtomicU64::new(0),
             skipped: AtomicU64::new(0),
         }
@@ -49,7 +60,7 @@ impl Sparse {
 
     fn due_at(&self, now_ms: u64) -> Option<u64> {
         let next = self.next_ms.load(Ordering::Relaxed);
-        let every = EVERY.as_millis() as u64;
+        let every = self.every.as_millis() as u64;
         if now_ms < next
             || self
                 .next_ms
@@ -151,7 +162,7 @@ impl Default for SparseBy {
 }
 
 /// 进程里第一次问起以来的毫秒数 / Milliseconds since this was first asked in the process
-fn since_start() -> u64 {
+pub(crate) fn since_start() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
@@ -186,6 +197,8 @@ macro_rules! warn_sparse {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::{EVERY, KEYS, Sparse, SparseBy};
 
     /// 第一条照记；之后 EVERY 之内的都不记，只数着；过了 EVERY 的下一条带上数到的次数，数从头再来
@@ -201,6 +214,15 @@ mod tests {
         assert_eq!(sparse.due_at(5 + every), Some(2));
         assert_eq!(sparse.due_at(5 + every + 1), None);
         assert_eq!(sparse.due_at(5 + 3 * every), Some(1));
+    }
+
+    /// 间隔可以自己定：一分钟的节流一分钟才记下一条 / The interval can be given: one a minute logs once a minute
+    #[test]
+    fn a_throttle_can_keep_its_own_interval() {
+        let sparse = Sparse::every(Duration::from_secs(60));
+        assert_eq!(sparse.due_at(5), Some(0));
+        assert_eq!(sparse.due_at(59_999), None);
+        assert_eq!(sparse.due_at(60_005), Some(1));
     }
 
     /// 按键分开时各键各算：一个键刚记过，别的键照样记得上；表满以后新来的键合用一个节流

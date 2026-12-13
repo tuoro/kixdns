@@ -23,6 +23,7 @@ use super::concurrency::{FlowControlState, PermitManager};
 use super::rules::RuleCacheRecord;
 use super::transport::{DohClient, DoqClient, DotMultiplexer, TcpMultiplexer, UdpClient};
 use super::types::{EngineInner, InflightMap};
+use crate::local_clients::LocalClients;
 
 #[derive(Clone)]
 pub struct Engine {
@@ -84,6 +85,10 @@ pub struct Engine {
     pub permit_manager: Arc<PermitManager>,
     // Adaptive flow control state (None when flow control is disabled) / 自适应流控状态（禁用流控时为None）
     pub flow_control_state: Option<Arc<FlowControlState>>,
+    /// 只服务本地客户端（见 [`LocalClients`]）：三个监听口收下报文或连接时先问它，开着时不是本地客户端的什么都不回
+    /// Only serve local clients (see [`LocalClients`]): the three listeners ask it before taking a
+    /// datagram or a connection, and with it on a client that is not local is answered nothing
+    pub(crate) local_clients: Arc<LocalClients>,
     /// 本机的邻居表，client_mac 按它认出客户端（见 [`Engine::client_mac`]）；配置换了也还是这一个
     /// The host's neighbor table, by which client_mac knows a client (see
     /// [`Engine::client_mac`]); the same one whatever the configuration
@@ -322,8 +327,22 @@ impl Engine {
             refresh_failures: Arc::default(),
             permit_manager,
             flow_control_state,
+            local_clients: Arc::new(LocalClients::new(settings.local_clients_only)),
             neighbors: Arc::new(NeighborTable::host()),
         })
+    }
+
+    /// 只服务本地客户端的判断（见 [`LocalClients`]）/ The decision to serve local clients only (see [`LocalClients`])
+    pub(crate) fn local_clients(&self) -> &LocalClients {
+        self.local_clients.as_ref()
+    }
+
+    /// 换一个只服务本地客户端的判断：测试注入自己的 / With another decision on serving local clients in
+    /// place: tests put in their own
+    #[cfg(test)]
+    pub(crate) fn with_local_clients(mut self, local_clients: Arc<LocalClients>) -> Self {
+        self.local_clients = local_clients;
+        self
     }
 
     /// 换上另一张邻居表：测试用它照假的表认客户端 / With another neighbor table in place: tests

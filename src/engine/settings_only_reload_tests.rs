@@ -7,6 +7,7 @@
 
 use std::net::Ipv4Addr;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{Name, RecordType};
@@ -15,6 +16,7 @@ use serde_json::{Value, json};
 use crate::engine::test_support::{
     Warnings, answering_upstream, ask, counting_settings, engine_from, first_a, peer,
 };
+use crate::local_clients::LocalClients;
 use crate::matcher::RuntimePipelineConfig;
 
 fn query(name: &str) -> Vec<u8> {
@@ -88,5 +90,39 @@ async fn a_reload_names_the_settings_that_take_a_restart() {
     assert_eq!(
         reload(json!({ "upstream_timeout_ms": 1234 })),
         Vec::<String>::new()
+    );
+}
+
+/// 只服务本地客户端这个开关重载即生效：判断说不是本地客户端的来源，开着时拒，关掉再重载就照接，不用重启
+/// The switch on serving local clients alone applies on a reload: a source the decision calls not
+/// local is refused with it on, and taken once it is off in a reload, without a restart
+#[tokio::test]
+async fn local_clients_only_applies_on_a_reload() {
+    let engine = engine_from(settings_only("127.0.0.1:9"))
+        .with_local_clients(Arc::new(LocalClients::for_tests(true, |_| false)));
+    let client = "203.0.113.7".parse().expect("an address");
+    assert!(
+        !engine.local_clients().accepts(client, "udp"),
+        "the source is not local and the switch is on"
+    );
+
+    let reload = |settings: Value| {
+        let mut config = settings_only("127.0.0.1:9");
+        for (key, value) in settings.as_object().unwrap() {
+            config["settings"][key] = value.clone();
+        }
+        let config: crate::config::PipelineConfig = serde_json::from_value(config).unwrap();
+        engine.reload(RuntimePipelineConfig::from_config(config).unwrap());
+    };
+
+    reload(json!({ "local_clients_only": false }));
+    assert!(
+        engine.local_clients().accepts(client, "udp"),
+        "the switch is off after the reload"
+    );
+    reload(json!({ "local_clients_only": true }));
+    assert!(
+        !engine.local_clients().accepts(client, "udp"),
+        "the switch is on after the reload"
     );
 }

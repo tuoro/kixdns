@@ -6,6 +6,10 @@ pub mod ecs;
 pub mod ecs_scope;
 pub mod engine;
 pub mod listeners;
+// 只服务本地客户端的判断（`settings.local_clients_only`）：三个监听口的入口都在本包里用，模块不对外
+// The decision to serve local clients only (`settings.local_clients_only`): the entry of every
+// listener uses it within this crate, and the module is not public
+mod local_clients;
 pub mod matcher;
 pub mod neighbor;
 pub mod notice;
