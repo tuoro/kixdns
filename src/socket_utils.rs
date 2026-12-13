@@ -521,18 +521,32 @@ fn prefix_of_v6_mask(mask: [u8; 16]) -> u8 {
 }
 
 /// 本机网卡上配着的地址连同前缀长度：IPv4 的前缀从子网掩码数出来，IPv6 的从它自己的掩码数出来（不假定 /64）。没有地址、
-/// 或者没有掩码（算不出网段）的不要
+/// 或者没有掩码（算不出网段）的不要。getifaddrs 读不了时（Linux 上 systemd 的 unit 没放行 `AF_NETLINK` 就会这样）记一条
+/// 告警，Linux 上换 `SIOCGIFCONF` 和 `/proc/net/if_inet6` 两条不用 netlink 的路再读
 /// The addresses configured on this machine's interfaces with their prefix lengths: an IPv4 one
 /// counted from its netmask, an IPv6 one from its own mask (no /64 assumed). Addresses without a
-/// netmask, whose network cannot be worked out, are left out
+/// netmask, whose network cannot be worked out, are left out. When getifaddrs cannot read them (a
+/// systemd unit that does not admit `AF_NETLINK` does that on Linux), a warning is logged and, on
+/// Linux, they are read through `SIOCGIFCONF` and `/proc/net/if_inet6` instead, neither of which goes
+/// through netlink
 #[cfg(unix)]
 fn local_addresses() -> Vec<(std::net::IpAddr, u8)> {
+    match getifaddrs_addresses() {
+        Ok(addresses) => addresses,
+        Err(error) => addresses_without_getifaddrs(&error),
+    }
+}
+
+/// [`local_addresses`] 的一条路：getifaddrs 列出来的 / One way of [`local_addresses`]: what
+/// getifaddrs lists
+#[cfg(unix)]
+fn getifaddrs_addresses() -> io::Result<Vec<(std::net::IpAddr, u8)>> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs 填好一张链表，用完由 freeifaddrs 释放 / getifaddrs fills a list freed by freeifaddrs
     if unsafe { libc::getifaddrs(&mut list) } != 0 {
-        return Vec::new();
+        return Err(io::Error::last_os_error());
     }
     let mut found = Vec::new();
     let mut entry = list;
@@ -568,7 +582,342 @@ fn local_addresses() -> Vec<(std::net::IpAddr, u8)> {
     }
     // SAFETY: list 来自上面成功的 getifaddrs / list comes from the successful getifaddrs above
     unsafe { libc::freeifaddrs(list) };
-    found
+    Ok(found)
+}
+
+/// getifaddrs 失败以后：Linux 上换两条不用 netlink 的路读，别的 unix 给空；不管哪种都记一条告警（一个进程一次）
+/// After getifaddrs failed: on Linux the addresses are read through two ways that do not go
+/// through netlink, other Unix systems give nothing, and either way one warning is logged (once per
+/// process)
+#[cfg(unix)]
+fn addresses_without_getifaddrs(error: &io::Error) -> Vec<(std::net::IpAddr, u8)> {
+    #[cfg(target_os = "linux")]
+    {
+        let (ipv4, ipv6) = without_netlink::addresses();
+        warn_getifaddrs_failed(error, Some((ipv4.len(), ipv6.len())));
+        ipv4.into_iter().chain(ipv6).collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        warn_getifaddrs_failed(error, None);
+        Vec::new()
+    }
+}
+
+/// getifaddrs 读不了时记一条 WARN，一个进程只记一次：网段每 10 秒、流控的每 30 秒会再读，不能每次都记。开着
+/// `local_clients_only` 时它意味着只认固定的几段，流控也认不出同网段的公网 IPv6 主机，所以要说清楚
+/// A WARN when the interfaces cannot be read, once per process: the networks are read again every 10
+/// seconds, and flow control's every 30, so it cannot be logged each time. With
+/// `local_clients_only` on it means only the fixed ranges count as local, and flow control cannot
+/// tell hosts of the same public IPv6 network apart, so that is said too
+#[cfg(unix)]
+fn warn_getifaddrs_failed(error: &io::Error, read_another_way: Option<(usize, usize)>) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        let errno = i64::from(error.raw_os_error().unwrap_or(0));
+        match read_another_way {
+            Some((ipv4, ipv6)) if ipv4 + ipv6 > 0 => tracing::warn!(
+                %error,
+                errno = errno,
+                ipv4_addresses = ipv4,
+                ipv6_addresses = ipv6,
+                "getifaddrs failed; SIOCGIFCONF and /proc/net/if_inet6 read this machine's addresses instead. A systemd unit whose RestrictAddressFamilies does not admit AF_NETLINK makes getifaddrs fail like this"
+            ),
+            Some(_) => tracing::warn!(
+                %error,
+                errno = errno,
+                ipv4_addresses = 0,
+                ipv6_addresses = 0,
+                "getifaddrs failed and SIOCGIFCONF and /proc/net/if_inet6 read nothing either: this machine's networks cannot be read, so with settings.local_clients_only on only the fixed ranges count as local, and flow control cannot tell hosts of the same public IPv6 network from the rest. A systemd unit whose RestrictAddressFamilies does not admit AF_NETLINK makes getifaddrs fail like this"
+            ),
+            None => tracing::warn!(
+                %error,
+                errno = errno,
+                "getifaddrs failed: this machine's networks cannot be read, so with settings.local_clients_only on only the fixed ranges count as local, and flow control cannot tell hosts of the same public IPv6 network from the rest"
+            ),
+        }
+    });
+}
+
+/// 不用 netlink 读本机地址。getifaddrs 在 Linux 上走 netlink，systemd 的 `RestrictAddressFamilies` 不放行
+/// `AF_NETLINK` 时它失败（errno 97），就换这里两条路：IPv4 用 `SIOCGIFCONF` 列地址、`SIOCGIFNETMASK` 取掩码，
+/// IPv6 读 `/proc/net/if_inet6`。两条各自失败只少那一族
+/// Reads this machine's addresses without netlink. getifaddrs goes through netlink on Linux and
+/// fails (errno 97) under a systemd unit whose `RestrictAddressFamilies` does not admit
+/// `AF_NETLINK`, so these two ways are used: IPv4 through `SIOCGIFCONF` for the addresses and
+/// `SIOCGIFNETMASK` for the masks, IPv6 from `/proc/net/if_inet6`. Each failing only leaves that
+/// family out
+#[cfg(target_os = "linux")]
+mod without_netlink {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use super::prefix_of_v4_mask;
+
+    /// Linux 的 `include/uapi/linux/sockios.h`：列网卡地址、取网卡掩码 / Linux's
+    /// `include/uapi/linux/sockios.h`: list the interfaces' addresses, take one's netmask
+    const SIOCGIFCONF: libc::c_ulong = 0x8912;
+    const SIOCGIFNETMASK: libc::c_ulong = 0x891b;
+
+    /// 缓冲先按这么多地址大，放不下就翻倍，最多到这么多 / The buffer starts at this many addresses and doubles
+    /// until they fit, up to this many
+    const FIRST_BUFFER: usize = 16;
+    const MOST_BUFFER: usize = 4096;
+
+    /// 一个地址连同它的前缀长度 / An address with its prefix length
+    type AddressWithPrefix = (IpAddr, u8);
+
+    /// 两条路的地址：IPv4 和 IPv6 各一份，各自读不到时是空的 / The addresses of both ways, IPv4 and
+    /// IPv6 each, empty when that one cannot be read
+    pub(super) fn addresses() -> (Vec<AddressWithPrefix>, Vec<AddressWithPrefix>) {
+        (ipv4_addresses(), ipv6_addresses())
+    }
+
+    /// `SIOCGIFCONF` 列出来的 IPv4 地址，每个再用 `SIOCGIFNETMASK` 取掩码算前缀。套接字只是这两个只读 ioctl 的
+    /// 入口，读完就关
+    /// The IPv4 addresses `SIOCGIFCONF` lists, each with the prefix its mask gives through
+    /// `SIOCGIFNETMASK`. The socket is just the way into these two read-only ioctls, closed after
+    fn ipv4_addresses() -> Vec<(IpAddr, u8)> {
+        // SAFETY: 一个 AF_INET 的数据报套接字；失败时下面直接返回，不做 ioctl / an AF_INET datagram
+        // socket; on failure it returns here and ioctles nothing
+        let socket =
+            unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        if socket < 0 {
+            return Vec::new();
+        }
+        let addresses = list_ipv4(socket);
+        // SAFETY: socket 是上面打开的那个，这里关掉一次 / the socket opened above, closed once
+        unsafe { libc::close(socket) };
+        addresses
+    }
+
+    /// 用 `socket` 列地址、取掩码 / Lists the addresses and takes their masks through `socket`
+    fn list_ipv4(socket: libc::c_int) -> Vec<(IpAddr, u8)> {
+        let entry = std::mem::size_of::<libc::ifreq>();
+        let mut buffer = vec![0u8; FIRST_BUFFER * entry];
+        let used = loop {
+            let mut conf: libc::ifconf = unsafe { std::mem::zeroed() };
+            conf.ifc_len = libc::c_int::try_from(buffer.len()).unwrap_or(libc::c_int::MAX);
+            // SAFETY: buffer 有 ifc_len 字节，ioctl 只往里写；conf 指向它 / buffer holds ifc_len bytes,
+            // the ioctl only writes into it, and conf points at it
+            conf.ifc_ifcu.ifcu_buf = buffer.as_mut_ptr().cast();
+            // SAFETY: 同一个套接字上只读的 ioctl，conf 是它要的结构 / a read-only ioctl on that socket,
+            // conf being the structure it takes
+            if unsafe { libc::ioctl(socket, SIOCGIFCONF as _, &mut conf) } < 0 {
+                return Vec::new();
+            }
+            let used = usize::try_from(conf.ifc_len).unwrap_or(0).min(buffer.len());
+            if used < buffer.len() || buffer.len() >= MOST_BUFFER * entry {
+                break used;
+            }
+            // 放不下：翻倍再列 / It did not fit: double the buffer and list again
+            buffer.resize(buffer.len() * 2, 0);
+        };
+
+        let mut found = Vec::new();
+        let mut offset = 0;
+        while offset + entry <= used {
+            // SAFETY: buffer 的前 used 字节是 ioctl 填的若干 ifreq，每项正好 entry 字节，这一项整个落在里面
+            // SAFETY: the first used bytes of the buffer are the ifreq entries the ioctl filled, each
+            // entry bytes long, and this one lies inside them
+            let request = unsafe { &*buffer.as_ptr().add(offset).cast::<libc::ifreq>() };
+            // SAFETY: ifr_addr 是 ioctl 填的地址，族是 AF_INET 时它是一个 sockaddr_in
+            // SAFETY: ifr_addr is the address the ioctl filled, a sockaddr_in when its family is AF_INET
+            let family = unsafe { request.ifr_ifru.ifru_addr.sa_family };
+            if i32::from(family) == libc::AF_INET {
+                // SAFETY: 族是 AF_INET，这一项就是一个 sockaddr_in / the family is AF_INET, so this is a
+                // sockaddr_in
+                let address = unsafe {
+                    &*std::ptr::addr_of!(request.ifr_ifru.ifru_addr).cast::<libc::sockaddr_in>()
+                };
+                if let Some(found_one) = address_of(socket, request, address) {
+                    found.push(found_one);
+                }
+            }
+            offset += entry;
+        }
+        found
+    }
+
+    /// 一个 ifreq 里的 IPv4 地址和它的前缀：`SIOCGIFNETMASK` 取掩码，取不到就不要这个地址
+    /// The IPv4 address in one ifreq with its prefix: the mask comes from `SIOCGIFNETMASK`, and an
+    /// address whose mask cannot be taken is left out
+    fn address_of(
+        socket: libc::c_int,
+        request: &libc::ifreq,
+        address: &libc::sockaddr_in,
+    ) -> Option<(IpAddr, u8)> {
+        let mut mask_request: libc::ifreq = unsafe { std::mem::zeroed() };
+        mask_request.ifr_name = request.ifr_name;
+        // SAFETY: 名字填好以后，这个只读 ioctl 把掩码写进 ifr_addr / with the name filled in, this
+        // read-only ioctl writes the mask into ifr_addr
+        if unsafe { libc::ioctl(socket, SIOCGIFNETMASK as _, &mut mask_request) } < 0 {
+            return None;
+        }
+        // SAFETY: SIOCGIFNETMASK 写的是同一个族的 sockaddr_in / SIOCGIFNETMASK writes a sockaddr_in of
+        // the same family
+        let mask = unsafe {
+            (*std::ptr::addr_of!(mask_request.ifr_ifru.ifru_addr).cast::<libc::sockaddr_in>())
+                .sin_addr
+                .s_addr
+        };
+        let address = Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr));
+        Some((IpAddr::V4(address), prefix_of_v4_mask(u32::from_be(mask))))
+    }
+
+    /// IPv6 地址和前缀从 `/proc/net/if_inet6` 读；读不到时是空的 / The IPv6 addresses and prefixes,
+    /// read from `/proc/net/if_inet6`; empty when it cannot be read
+    fn ipv6_addresses() -> Vec<(IpAddr, u8)> {
+        match std::fs::read_to_string("/proc/net/if_inet6") {
+            Ok(text) => ipv6_networks_from_proc(&text),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// `/proc/net/if_inet6` 的每一行：32 位十六进制的地址、网卡序号、前缀长度、scope、flags、网卡名，后五个都是十六进制。
+    /// 字段不够、地址不是 32 位十六进制、前缀超过 128 的行跳过，不影响别的行；`::1`、链路本地也照收，过滤留给用它的地方
+    /// Each line of `/proc/net/if_inet6`: a 32-digit hexadecimal address, then the interface's index,
+    /// the prefix length, the scope and the flags (all hexadecimal) and the interface's name. A line
+    /// with fewer fields, an address that is not 32 hexadecimal digits or a prefix past 128 is
+    /// skipped and does not keep the other lines out; `::1` and link-local addresses are kept, leaving
+    /// the filtering to what uses them
+    pub(super) fn ipv6_networks_from_proc(text: &str) -> Vec<(IpAddr, u8)> {
+        let mut found = Vec::new();
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            let (
+                Some(address),
+                Some(_index),
+                Some(prefix),
+                Some(_scope),
+                Some(_flags),
+                Some(_name),
+            ) = (
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+            )
+            else {
+                continue;
+            };
+            let Some(address) = ipv6_address(address) else {
+                continue;
+            };
+            let Ok(prefix) = u8::from_str_radix(prefix, 16) else {
+                continue;
+            };
+            if prefix > 128 {
+                continue;
+            }
+            found.push((IpAddr::V6(address), prefix));
+        }
+        found
+    }
+
+    /// 32 位十六进制的 IPv6 地址：按字节读，不是这两个字符的行不 panic，只跳过
+    /// An IPv6 address written as 32 hexadecimal digits, read by bytes: a line that is not those
+    /// characters does not panic, it is skipped
+    fn ipv6_address(digits: &str) -> Option<Ipv6Addr> {
+        let digits = digits.as_bytes();
+        if digits.len() != 32 {
+            return None;
+        }
+        let mut address = [0u8; 16];
+        for (index, byte) in address.iter_mut().enumerate() {
+            *byte = hex_digit(digits[index * 2])? << 4 | hex_digit(digits[index * 2 + 1])?;
+        }
+        Some(Ipv6Addr::from(address))
+    }
+
+    /// 一个十六进制的数字 / One hexadecimal digit
+    fn hex_digit(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::net::IpAddr;
+
+        use super::*;
+
+        /// `/proc/net/if_inet6` 的解析：文档地址的几行读得出地址和前缀，前缀不是 64 的照它自己的
+        /// Parsing `/proc/net/if_inet6`: the documented ranges' lines give their addresses and prefixes,
+        /// and a prefix that is not a 64 is taken as it is
+        #[test]
+        fn addresses_and_prefixes_come_out_of_the_proc_file() {
+            let text = "\
+20010db8000000000000000000000001 02 20 00 80 eth0
+fe800000000000000000000000000001 03 40 20 80 lan0
+00000000000000000000000000000001 01 80 10 80 lo
+20010db8000200000000000000000001 04 30 00 80 eth0
+20010db8000300000000000000000001 05 38 00 80 eth0
+";
+            let want = [
+                ("2001:db8::1".parse::<IpAddr>().expect("an address"), 32),
+                ("fe80::1".parse().expect("an address"), 64),
+                ("::1".parse().expect("an address"), 128),
+                ("2001:db8:2::1".parse().expect("an address"), 48),
+                ("2001:db8:3::1".parse().expect("an address"), 56),
+            ];
+            assert_eq!(ipv6_networks_from_proc(text), want);
+        }
+
+        /// 字段不够、地址不是 32 位十六进制、前缀超过 128 或不是十六进制的行跳过，不崩，也不影响别的行
+        /// A line with too few fields, an address that is not 32 hexadecimal digits, or a prefix past 128
+        /// or not hexadecimal is skipped without a panic and without keeping the others out
+        #[test]
+        fn a_bad_line_is_skipped() {
+            let text = "\
+20010db8000000000000000000000001 02 40 00 80 eth0
+20010db8000000000000000000000001 02 40 00
+20010db8000000000000000000000 02 40 00 80 eth0
+20010db800000000000000000000001 02 40 00 80 eth0
+zzzz0db8000000000000000000000001 02 40 00 80 eth0
+20010db8000000000000000000000001 02 81 00 80 eth0
+20010db8000000000000000000000001 02 zz 00 80 eth0
+20010db8000000000000000000000001 02 40 00 80
+0€0€0€0€0€0€0€0000 02 40 00 80 eth0
+";
+            let want = [("2001:db8::1".parse::<IpAddr>().expect("an address"), 64)];
+            assert_eq!(ipv6_networks_from_proc(text), want);
+        }
+
+        /// 没有一行读得出时是空的，空文本也一样 / Nothing comes out when no line reads, empty text too
+        #[test]
+        fn nothing_readable_gives_nothing() {
+            assert!(ipv6_networks_from_proc("").is_empty());
+            assert!(ipv6_networks_from_proc("\n\n  \n").is_empty());
+        }
+
+        /// 不用 getifaddrs 的这条路读得出回环：IPv4 是 127.0.0.1/8，IPv6 有回环时是 ::1/128
+        /// This way, without getifaddrs, reads the loopback: 127.0.0.1/8 for IPv4, and ::1/128 for IPv6
+        /// where there is one
+        #[test]
+        fn the_way_without_netlink_reads_the_loopback() {
+            let (ipv4, ipv6) = addresses();
+            let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            assert!(
+                ipv4.iter()
+                    .any(|(address, prefix)| *address == loopback && *prefix == 8),
+                "{ipv4:?}"
+            );
+            if std::path::Path::new("/proc/net/if_inet6").exists() {
+                let loopback = IpAddr::V6(Ipv6Addr::LOCALHOST);
+                assert!(
+                    ipv6.iter()
+                        .any(|(address, prefix)| *address == loopback && *prefix == 128),
+                    "{ipv6:?}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
