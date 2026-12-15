@@ -287,7 +287,7 @@ impl DohClient {
             roots.add(root.clone()).expect("test root");
         }
         self.tls = doh_tls_config(
-            ClientConfig::builder()
+            crate::tls::client_builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         );

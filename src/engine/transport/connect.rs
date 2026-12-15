@@ -580,7 +580,7 @@ impl Aging {
 pub(super) fn build_tls_client_config() -> anyhow::Result<ClientConfig> {
     let mut root_store = RootCertStore::empty();
     root_store.extend(TLS_SERVER_ROOTS.iter().cloned());
-    let config = ClientConfig::builder()
+    let config = crate::tls::client_builder()
         .with_root_certificates(root_store)
         .with_no_client_auth();
     Ok(config)

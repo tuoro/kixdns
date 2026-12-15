@@ -416,10 +416,12 @@ async fn run_dns_server(
     // Run DNS server
     init_tracing(debug);
 
-    // 装上 rustls 的进程级加密实现 aws-lc-rs：上游的 DoT、DoH、DoQ 和 DoH 服务都用它，对方支持时协商出后量子的
-    // X25519MLKEM768
-    // Install aws-lc-rs as rustls' process-wide crypto provider: upstream DoT, DoH and DoQ and the DoH
-    // server all use it, settling on the post-quantum X25519MLKEM768 where the other side offers it
+    // 上游的 DoT、DoH、DoQ 和 DoH 服务建 TLS 配置时都显式用 aws-lc-rs（`kixdns::tls`），对方支持时协商出后量子的
+    // X25519MLKEM768；这里再把它装成 rustls 的进程级默认，依赖库里有谁去取进程默认时拿到的也是它
+    // Upstream DoT, DoH and DoQ and the DoH server build their TLS configurations on aws-lc-rs
+    // explicitly (`kixdns::tls`), settling on the post-quantum X25519MLKEM768 where the other side
+    // offers it; it is also installed as rustls' process-wide default here, so a dependency that
+    // looks the default up gets it too
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("failed to install rustls crypto provider"))?;

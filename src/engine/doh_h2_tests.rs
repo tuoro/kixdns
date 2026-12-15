@@ -100,7 +100,7 @@ fn tls_acceptor(alpn: &[&[u8]]) -> (tokio_rustls::TlsAcceptor, CertificateDer<'s
     let cert = params.self_signed(&pair).unwrap();
     let cert_der = CertificateDer::from(cert.der().to_vec());
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pair.serialize_der()));
-    let mut tls = rustls::ServerConfig::builder()
+    let mut tls = crate::tls::server_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert_der.clone()], key)
         .unwrap();
