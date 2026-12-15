@@ -93,7 +93,7 @@ pub(super) fn self_signed_tls_with(
             .expect("server config")
     };
     let mut server = match kx {
-        None => build(rustls::ServerConfig::builder()),
+        None => build(crate::tls::server_builder()),
         Some(kx) => {
             let provider = rustls::crypto::CryptoProvider {
                 kx_groups: kx,
@@ -110,7 +110,7 @@ pub(super) fn self_signed_tls_with(
 
     let mut roots = RootCertStore::empty();
     roots.add(cert_der).expect("trust the test certificate");
-    let mut client = ClientConfig::builder()
+    let mut client = crate::tls::client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     client.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();

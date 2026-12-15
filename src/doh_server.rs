@@ -30,7 +30,6 @@ use hyper::body::Body;
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use rustls::ServerConfig;
 use rustls::pki_types::{
     CertificateDer, PrivateKeyDer,
     pem::{self, PemObject},
@@ -720,7 +719,7 @@ fn build_tls_acceptor(
     anyhow::ensure!(!certs.is_empty(), "no certificates found in {cert_path}");
     let key = load_private_key(key_path, key)?;
 
-    let mut tls_config = ServerConfig::builder()
+    let mut tls_config = crate::tls::server_builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .with_context(|| format!("build TLS server config (cert: {cert_path}, key: {key_path})"))?;

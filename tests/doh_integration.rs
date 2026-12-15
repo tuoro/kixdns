@@ -189,7 +189,7 @@ async fn raw_tls_connect(
     roots
         .add(CertificateDer::from_pem_slice(server.cert_pem.as_bytes()).expect("parse cert pem"))
         .expect("add root");
-    let config = rustls::ClientConfig::builder()
+    let config = kixdns::tls::client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
@@ -873,7 +873,7 @@ async fn http2_connect(
     roots
         .add(CertificateDer::from_pem_slice(server.cert_pem.as_bytes()).expect("parse cert pem"))
         .expect("add root");
-    let mut config = rustls::ClientConfig::builder()
+    let mut config = kixdns::tls::client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = vec![b"h2".to_vec()];
