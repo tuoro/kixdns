@@ -285,6 +285,14 @@ mod tests {
         assert_eq!((stats.ipv4_ranges_count, stats.ipv6_ranges_count), (3, 1));
 
         let reader = maxminddb::Reader::from_source(std::fs::read(&output).unwrap()).unwrap();
+        // 转出来的库还要过 maxminddb 自己的检查：reader 越来越严（0.34 起拒绝指针指指针这类写法），
+        // writer 或 reader 以后换了、升级了，这里先发现
+        // What is written has to pass maxminddb's own check too: the reader keeps getting stricter
+        // (since 0.34 it refuses a pointer to a pointer and the like), so a changed writer or an
+        // upgraded reader shows up here first
+        reader
+            .verify()
+            .expect("the written database passes maxminddb's verification");
         assert_eq!(reader.metadata().binary_format_major_version, 2);
         assert!(reader.metadata().build_epoch > 0);
         assert_eq!(reader.metadata().ip_version, 6);
